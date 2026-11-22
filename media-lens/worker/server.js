@@ -40,7 +40,7 @@ import { clusterFromDocument, discoverStories } from './discovery/discover.js';
 import { parseArticleUrl } from './address-policy.js';
 import { ARTIFACT_KINDS, validate } from '../schema/validate.js';
 import { createAuditLogger, AUDIT_EVENTS } from './audit.js';
-import { createFixedWindowLimiter, createLiveUrlAdmissionController, isHeldFetchSlot } from './rate-limit.js';
+import { createFixedWindowLimiter, createLiveUrlAdmissionController, claimFetchSlot } from './rate-limit.js';
 import { hostIsAllowlisted, rateLimitHostKeys, safeUrlAuditFields } from './host-key.js';
 import { createTypesafeBudget } from './typesafe-budget.js';
 import { buildBudgetWarnAlert, createAlertTransport, readAlertCredential } from './alert.js';
@@ -217,9 +217,8 @@ export async function preparePayload({ payload, config, fetchArticle, extractImp
         { code: 'live_url_disabled' }
       );
     }
-    if (!isHeldFetchSlot(fetchSlot)) {
-      throw new TypeError('URL fetch needs a held slot: call preparePayload only inside liveUrlAdmission.runWithFetchSlot(hostKeys, (fetchSlot) => preparePayload({ ..., fetchSlot }))');
-    }
+    const { bareHost } = parseArticleUrl(payload.url);
+    claimFetchSlot(fetchSlot, rateLimitHostKeys(bareHost));
     // Connect-time pin: never call global fetch on a user-supplied URL.
     const fetched = await (fetchArticle || fetchArticleSafely)(payload.url, {
       timeoutMs: config.limits.urlFetchTimeoutMs,

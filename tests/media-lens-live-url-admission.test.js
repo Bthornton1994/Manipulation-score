@@ -4,7 +4,7 @@ import http from 'node:http';
 import { createServer, preparePayload } from '../media-lens/worker/server.js';
 import { loadConfig } from '../media-lens/worker/config.js';
 import { createAuditLogger } from '../media-lens/worker/audit.js';
-import { createLiveUrlAdmissionController, isHeldFetchSlot } from '../media-lens/worker/rate-limit.js';
+import { claimFetchSlot, createLiveUrlAdmissionController } from '../media-lens/worker/rate-limit.js';
 import { rateLimitHostKeys } from '../media-lens/worker/host-key.js';
 import { TRAFILATURA_VERSION } from '../media-lens/worker/trafilatura-extract.js';
 import { runModels } from '../media-lens/formal/run-models.js';
@@ -382,14 +382,17 @@ test('runWithFetchSlot frees the slot after a sync throw, an async rejection or 
   let captured;
   const result = await controller.runWithFetchSlot(['a.example'], (slot) => {
     captured = slot;
-    assert.equal(isHeldFetchSlot(slot), true);
+    assert.throws(() => claimFetchSlot(slot, ['b.example']), /different host keys/);
+    claimFetchSlot(slot, ['a.example', 'a.example']);
+    assert.throws(() => claimFetchSlot(slot, ['a.example']), /already claimed/);
     assert.equal(controller.inspect().inFlight, 1);
     return 'ok';
   });
   assert.deepEqual(result, { admitted: true, value: 'ok' });
   assert.equal(controller.inspect().inFlight, 0);
-  assert.equal(isHeldFetchSlot(captured), false, 'a settled slot is no longer held');
-  assert.equal(isHeldFetchSlot({ held: true }), false, 'a look-alike slot is rejected');
+  assert.throws(() => claimFetchSlot(captured, ['a.example']), /already released/);
+  assert.throws(() => claimFetchSlot({ held: true }, ['a.example']), /issued by liveUrlAdmission\.runWithFetchSlot/);
+  assert.throws(() => claimFetchSlot(undefined, ['a.example']), TypeError);
   assert.throws(() => {
     captured.held = true;
   }, TypeError);
@@ -410,13 +413,84 @@ test('preparePayload refuses a URL fetch outside runWithFetchSlot', async () => 
     fetched = true;
     return fetchFails();
   };
-  await assert.rejects(preparePayload({ payload: url('a.example'), config, fetchArticle }), /held slot/);
+  await assert.rejects(preparePayload({ payload: url('a.example'), config, fetchArticle }), TypeError);
   let leaked;
   const controller = createLiveUrlAdmissionController({ maxGlobal: 10, maxPerHost: 10, maxConcurrent: 1, now: () => 0 });
-  await controller.runWithFetchSlot(['a.example'], (slot) => (leaked = slot));
-  await assert.rejects(preparePayload({ payload: url('a.example'), config, fetchArticle, fetchSlot: leaked }), /held slot/);
-  await assert.rejects(preparePayload({ payload: url('a.example'), config, fetchArticle, fetchSlot: { held: true } }), /held slot/);
+  await controller.runWithFetchSlot(rateLimitHostKeys('a.example'), (slot) => (leaked = slot));
+  await assert.rejects(preparePayload({ payload: url('a.example'), config, fetchArticle, fetchSlot: leaked }), TypeError);
+  await assert.rejects(preparePayload({ payload: url('a.example'), config, fetchArticle, fetchSlot: { held: true } }), TypeError);
   assert.equal(fetched, false);
+});
+
+test('one fetch slot allows exactly one URL fetch, even when two preparePayload calls race on it', async () => {
+  const config = liveUrlConfig({}, {});
+  let fetches = 0;
+  const gate = deferred();
+  const fetchArticle = async () => {
+    fetches += 1;
+    await gate.promise;
+    return fetchFails();
+  };
+  const controller = createLiveUrlAdmissionController({ maxGlobal: 10, maxPerHost: 10, maxConcurrent: 1, now: () => 0 });
+  const outcome = await controller.runWithFetchSlot(rateLimitHostKeys('a.example'), async (fetchSlot) => {
+    const first = preparePayload({ payload: url('a.example'), config, fetchArticle, fetchSlot });
+    const second = preparePayload({ payload: url('a.example'), config, fetchArticle, fetchSlot });
+    const settledSecond = await Promise.allSettled([second]);
+    gate.resolve();
+    return [...(await Promise.allSettled([first])), ...settledSecond];
+  });
+  assert.equal(outcome.admitted, true);
+  const [first, second] = outcome.value;
+  assert.equal(first.status, 'rejected');
+  assert.equal(first.reason.code, 'FETCH_ERROR');
+  assert.equal(second.status, 'rejected');
+  assert.ok(second.reason instanceof TypeError);
+  assert.match(second.reason.message, /already claimed/);
+  assert.equal(fetches, 1);
+});
+
+test('a fetch slot admitted for host A cannot fetch host B', async () => {
+  const config = liveUrlConfig({}, {});
+  let fetches = 0;
+  const fetchArticle = async () => {
+    fetches += 1;
+    return fetchFails();
+  };
+  const controller = createLiveUrlAdmissionController({ maxGlobal: 10, maxPerHost: 10, maxConcurrent: 1, now: () => 0 });
+  const outcome = await controller.runWithFetchSlot(rateLimitHostKeys('www.alpha.example'), (fetchSlot) =>
+    preparePayload({ payload: url('beta.example'), config, fetchArticle, fetchSlot }).then(
+      () => 'fetched',
+      (err) => err
+    )
+  );
+  assert.ok(outcome.value instanceof TypeError);
+  assert.match(outcome.value.message, /different host keys/);
+  assert.equal(fetches, 0);
+});
+
+test('rate and concurrency env limits parse as strict integers and fail closed on anything else', () => {
+  const names = [
+    ['MEDIA_LENS_MAX_ANALYSES_PER_MINUTE', 'maxAnalysesPerMinute'],
+    ['MEDIA_LENS_MAX_LIVE_URL_PER_MINUTE', 'maxLiveUrlPerMinute'],
+    ['MEDIA_LENS_MAX_LIVE_URL_PER_HOST_PER_MINUTE', 'maxLiveUrlPerHostPerMinute'],
+    ['MEDIA_LENS_MAX_CONCURRENT_LIVE_URL', 'maxConcurrentLiveUrl'],
+    ['MEDIA_LENS_MAX_STORY_DISCOVERY_PER_MINUTE', 'maxStoryDiscoveryPerMinute']
+  ];
+  const defaults = loadConfig({}).limits;
+  for (const [envName, key] of names) {
+    for (const bad of ['NaN', '1.5', '-1', 'Infinity', '10px', '1e3', '0x10']) {
+      assert.throws(
+        () => loadConfig({ [envName]: bad }),
+        (err) => err instanceof RangeError && err.message.startsWith(`Invalid ${envName}: expected integer in [`) && !err.message.includes(bad),
+        `${envName}=${bad}`
+      );
+    }
+    assert.equal(loadConfig({ [envName]: '0' }).limits[key], 0, `${envName}=0 denies all`);
+    assert.equal(loadConfig({ [envName]: ' 7 ' }).limits[key], 7);
+    assert.equal(loadConfig({ [envName]: '' }).limits[key], defaults[key]);
+    assert.equal(loadConfig({}).limits[key], defaults[key]);
+    assert.ok(Number.isInteger(defaults[key]) && defaults[key] > 0, `${key} default`);
+  }
 });
 
 test('a synchronous fetch throw over HTTP still frees the slot for the next request', async () => {

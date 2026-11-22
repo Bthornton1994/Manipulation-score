@@ -30,9 +30,8 @@ async function handle() {
 const GUARDED_PREPARE = `
 async function preparePayload({ payload, fetchArticle, fetchSlot }) {
   if (payload.mode === 'url') {
-    if (!isHeldFetchSlot(fetchSlot)) {
-      throw new TypeError('no slot');
-    }
+    const { bareHost } = parseArticleUrl(payload.url);
+    claimFetchSlot(fetchSlot, rateLimitHostKeys(bareHost));
     return (fetchArticle || fetchArticleSafely)(payload.url);
   }
 }
@@ -112,15 +111,32 @@ test('Security bypass 3: analysis or any other call inside the slot callback is 
   assert.ok(dropped.some((p) => /as `fetchSlot`/.test(p.message)));
 });
 
-test('removing or moving the preparePayload slot guard is flagged', () => {
-  const unguarded = FIXED_SHAPE.replace('if (!isHeldFetchSlot(fetchSlot)) {', 'if (false) {');
-  assert.ok(lintFetchSlotScope('server.js', unguarded).some((p) => /isHeldFetchSlot/.test(p.message)));
-  const late = FIXED_SHAPE.replace(
-    "    if (!isHeldFetchSlot(fetchSlot)) {\n      throw new TypeError('no slot');\n    }\n    return (fetchArticle || fetchArticleSafely)(payload.url);",
-    "    const r = (fetchArticle || fetchArticleSafely)(payload.url);\n    if (!isHeldFetchSlot(fetchSlot)) {\n      throw new TypeError('no slot');\n    }\n    return r;"
-  );
-  assert.notEqual(late, FIXED_SHAPE);
-  assert.ok(lintFetchSlotScope('server.js', late).some((p) => /isHeldFetchSlot/.test(p.message)));
+test('removing, moving or conditioning the preparePayload claimFetchSlot is flagged', () => {
+  const claim = '    claimFetchSlot(fetchSlot, rateLimitHostKeys(bareHost));\n';
+  const fetchLine = '    return (fetchArticle || fetchArticleSafely)(payload.url);';
+  const variants = {
+    removed: FIXED_SHAPE.replace(claim, ''),
+    late: FIXED_SHAPE.replace(claim + fetchLine, '    const r = (fetchArticle || fetchArticleSafely)(payload.url);\n' + claim + '    return r;'),
+    emptyIfGuard: FIXED_SHAPE.replace(claim, '    if (!isHeldFetchSlot(fetchSlot)) {}\n'),
+    insideIf: FIXED_SHAPE.replace(claim, '    if (fetchSlot) {\n  ' + claim + '    }\n'),
+    bracelessIf: FIXED_SHAPE.replace(claim, '    if (fetchSlot) claimFetchSlot(fetchSlot, rateLimitHostKeys(bareHost));\n'),
+    shortCircuit: FIXED_SHAPE.replace(claim, '    fetchSlot && claimFetchSlot(fetchSlot, rateLimitHostKeys(bareHost));\n')
+  };
+  for (const [name, src] of Object.entries(variants)) {
+    assert.notEqual(src, FIXED_SHAPE, name);
+    assert.ok(lintFetchSlotScope('server.js', src).some((p) => p.message.includes('as its own statement in the same block as, and before, the URL fetch')), name);
+  }
+});
+
+test('a second URL fetch call or fetchArticleSafely alias in server.js is flagged', () => {
+  const sneakyLine = '  return fetchArticleSafely(url, {});';
+  const second = `${FIXED_SHAPE}\nasync function sneaky(url) {\n${sneakyLine}\n}\n`;
+  const problems = lintFetchSlotScope('server.js', second);
+  assert.ok(problems.some((p) => /exactly one place/.test(p.message) && p.line === second.split('\n').indexOf(sneakyLine) + 1));
+  const alias = `${FIXED_SHAPE}\nconst grab = fetchArticleSafely;\n`;
+  assert.ok(lintFetchSlotScope('server.js', alias).some((p) => /exactly one place/.test(p.message)));
+  const importOnly = `import { fetchArticleSafely } from './safe-fetch.js';\n${FIXED_SHAPE}`;
+  assert.deepEqual(lintFetchSlotScope('server.js', importOnly), []);
 });
 
 test('identifiers inside comments and strings do not trip the structural rules', () => {

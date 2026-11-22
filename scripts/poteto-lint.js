@@ -6,6 +6,7 @@ export const SERVER = 'media-lens/worker/server.js';
 export const COMMENT_GUARDED = Object.freeze([
   SERVER,
   'media-lens/worker/rate-limit.js',
+  'media-lens/worker/config.js',
   'tests/media-lens-live-url-admission.test.js',
   'tests/poteto-lint.test.js',
   'media-lens/formal/live-url-admission.model.js',
@@ -168,17 +169,43 @@ export function lintFetchSlotScope(file, src) {
     }
   }
 
+  const fetchCalls = [...code.matchAll(FETCH_CALL)];
+  const safeRefs = [...code.matchAll(/\bfetchArticleSafely\b/g)].filter((m) => !/^\s*import\b/.test(code.slice(code.lastIndexOf('\n', m.index) + 1)));
+  if (fetchCalls.length !== 1 || safeRefs.length !== 1) {
+    const extra = fetchCalls[1] ?? safeRefs.find((m) => !fetchCalls.some((c) => m.index >= c.index && m.index < c.index + c[0].length)) ?? fetchCalls[0] ?? { index: 0 };
+    report(
+      extra.index,
+      `server.js must fetch a URL in exactly one place, \`(fetchArticle || fetchArticleSafely)(payload.url, ...)\` in preparePayload() right after claimFetchSlot; found ${fetchCalls.length} fetch call(s) and ${safeRefs.length} fetchArticleSafely reference(s). A second call or alias fetches without spending a slot. Fix: route the fetch through preparePayload() inside runWithFetchSlot and delete the other one.`
+    );
+  }
+
   const decl = /\bfunction\s+preparePayload\s*\(/.exec(code);
   if (decl) {
     const bodyOpen = code.indexOf('{', matchingClose(code, code.indexOf('(', decl.index), '(', ')'));
     const body = code.slice(bodyOpen, matchingClose(code, bodyOpen) + 1);
-    const guard = body.search(/\bif\s*\(\s*!\s*isHeldFetchSlot\s*\(\s*fetchSlot\s*\)\s*\)/);
-    const fetchCall = body.search(/\bfetchArticleSafely\b/);
-    if (guard === -1 || (fetchCall !== -1 && guard > fetchCall)) {
-      report(decl.index, 'preparePayload() must reject a URL fetch with `if (!isHeldFetchSlot(fetchSlot)) throw ...` before calling fetchArticleSafely, so a call outside runWithFetchSlot cannot fetch without a slot.');
+    const claim = /\bclaimFetchSlot\s*\(\s*fetchSlot\s*,/.exec(body);
+    const fetchCall = new RegExp(FETCH_CALL.source).exec(body);
+    const unconditional =
+      claim && fetchCall && claim.index < fetchCall.index && /[;{}]\s*$/.test(body.slice(0, claim.index)) && enclosingBlock(body, claim.index) === enclosingBlock(body, fetchCall.index);
+    if (!unconditional) {
+      report(
+        bodyOpen + (claim ? claim.index : 0),
+        'preparePayload() must call `claimFetchSlot(fetchSlot, rateLimitHostKeys(bareHost));` as its own statement in the same block as, and before, the URL fetch; not inside an if, a ternary or a short-circuit. Otherwise a call outside runWithFetchSlot, a reused slot or another host\'s slot can fetch.'
+      );
     }
   }
   return problems;
+}
+
+const FETCH_CALL = /\(\s*fetchArticle\s*\|\|\s*fetchArticleSafely\s*\)\s*\(|\bfetchArticle(?:Safely)?\s*\(/g;
+
+function enclosingBlock(code, index) {
+  const open = [];
+  for (let k = 0; k < index; k += 1) {
+    if (code[k] === '{') open.push(k);
+    else if (code[k] === '}') open.pop();
+  }
+  return open[open.length - 1] ?? -1;
 }
 
 const STOP = new Set('the a an and or of to in on for is are be this that it its by with as at from not no do does when then than into only so we our if else'.split(' '));

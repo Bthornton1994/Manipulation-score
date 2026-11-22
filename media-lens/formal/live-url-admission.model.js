@@ -11,7 +11,7 @@
  * Does not prove: that server.js authorizes before admission, or that it
  * releases the slot before analyze(). Those are enforced by
  * runWithFetchSlot (callers never hold a release handle), the
- * isHeldFetchSlot guard in preparePayload, scripts/poteto-lint.js, and the
+ * single-use, host-bound claimFetchSlot in preparePayload, scripts/poteto-lint.js, and the
  * loopback HTTP tests in tests/media-lens-live-url-admission.test.js.
  * The baseline systems are hand-written replicas of the historical split
  * gates; the matching historical code was checked by running the HTTP tests

@@ -151,18 +151,33 @@ export function createConcurrencyGate(maxConcurrent) {
   };
 }
 
-/** @type {WeakSet<object>} */
-const issuedSlots = new WeakSet();
+/** @type {WeakMap<object, { held: boolean, claimed: boolean, hostKeys: string }>} */
+const slotRecords = new WeakMap();
+
+/** @param {readonly string[]} keys */
+const keySignature = (keys) => JSON.stringify([...new Set(keys)].sort());
 
 /**
- * True only for a slot object issued by runWithFetchSlot whose fetch callback
- * has not settled yet. A look-alike `{ held: true }` is rejected.
+ * Spends the one URL fetch a slot from runWithFetchSlot allows. Throws
+ * TypeError unless the slot was issued by runWithFetchSlot, its fetch
+ * callback has not settled, it has not been claimed before, and
+ * expectedHostKeys are the host keys it was admitted for. A look-alike
+ * `{ held: true }`, a second fetch on one slot, or a fetch for another host
+ * cannot pass.
  *
  * @param {unknown} slot
- * @returns {boolean}
+ * @param {readonly string[]} expectedHostKeys
+ * @returns {void}
  */
-export function isHeldFetchSlot(slot) {
-  return typeof slot === 'object' && slot !== null && issuedSlots.has(slot) && /** @type {LiveUrlFetchSlot} */ (slot).held === true;
+export function claimFetchSlot(slot, expectedHostKeys) {
+  const record = typeof slot === 'object' && slot !== null ? slotRecords.get(slot) : undefined;
+  if (record === undefined) throw new TypeError('URL fetch needs a slot issued by liveUrlAdmission.runWithFetchSlot');
+  if (!record.held) throw new TypeError('URL fetch slot was already released');
+  if (record.claimed) throw new TypeError('URL fetch slot was already claimed; one slot allows one fetch');
+  if (!Array.isArray(expectedHostKeys) || keySignature(expectedHostKeys) !== record.hostKeys) {
+    throw new TypeError('URL fetch slot was admitted for different host keys');
+  }
+  record.claimed = true;
 }
 
 /**
@@ -171,7 +186,8 @@ export function isHeldFetchSlot(slot) {
  *   releaseFetchSlot frees this admission's fetch slot once; later calls do nothing.
  * @typedef {{ admitted: false, reason: LiveUrlDenialReason }} LiveUrlDenied
  * @typedef {LiveUrlAdmitted | LiveUrlDenied} LiveUrlAdmission
- * @typedef {{ readonly held: boolean }} LiveUrlFetchSlot
+ * @typedef {Readonly<Record<string, never>>} LiveUrlFetchSlot
+ *   Opaque capability for one URL fetch; only claimFetchSlot reads or spends it.
  * @typedef {{ global: number, hosts: Record<string, number>, inFlight: number }} LiveUrlAdmissionCounters
  *
  * @typedef {object} LiveUrlAdmissionController
@@ -242,17 +258,14 @@ export function createLiveUrlAdmissionController({
       if (typeof fetchFn !== 'function') throw new TypeError('runWithFetchSlot(hostKeys, fetchFn) needs a fetch callback');
       const admission = tryAdmit(hostKeys);
       if (!admission.admitted) return admission;
-      let held = true;
-      const slot = Object.freeze({
-        get held() {
-          return held;
-        }
-      });
-      issuedSlots.add(slot);
+      let record;
       try {
+        const slot = Object.freeze({});
+        record = { held: true, claimed: false, hostKeys: keySignature(hostKeys) };
+        slotRecords.set(slot, record);
         return { admitted: true, value: await fetchFn(slot) };
       } finally {
-        held = false;
+        if (record) record.held = false;
         admission.releaseFetchSlot();
       }
     },

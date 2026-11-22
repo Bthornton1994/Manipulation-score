@@ -1,3 +1,22 @@
+/**
+ * Bounded exhaustive model of live-URL admission.
+ *
+ * Proves, for LIMITS, REQUESTS, MAX_DEPTH and the tick budget below: the real
+ * createLiveUrlAdmissionController().tryAdmit, with the slot released when
+ * the fetch settles, holds I1-I5 on every reachable state, including host
+ * windows that start at different times and expire at different instants.
+ * Counters are compared as live effective counts, so pruning an expired key
+ * is not a quota burn.
+ *
+ * Does not prove: that server.js authorizes before admission, or that it
+ * releases the slot before analyze(). Those are enforced by
+ * runWithFetchSlot (callers never hold a release handle), the
+ * isHeldFetchSlot guard in preparePayload, scripts/poteto-lint.js, and the
+ * loopback HTTP tests in tests/media-lens-live-url-admission.test.js.
+ * The baseline systems are hand-written replicas of the historical split
+ * gates; the matching historical code was checked by running the HTTP tests
+ * against it, not by this model.
+ */
 import { rateLimitHostKeys } from '../worker/host-key.js';
 
 export const LIMITS = Object.freeze({
@@ -17,6 +36,7 @@ export const REQUESTS = Object.freeze([
 
 export const MAX_DEPTH = 9;
 export const MAX_TICKS = 1;
+export const MAX_HALF_TICKS = 2;
 
 export const BUGS = Object.freeze({
   host_burn: 'PR #175 / PR #199: per-host 429 burns worker-wide (and sibling host-key) quota',
@@ -24,8 +44,6 @@ export const BUGS = Object.freeze({
   auth_burn: 'PR #127: rejected URL burns quota',
   slot_held_through_analyze: 'PR #124 (Codex P2): fetch slot held during Jev analysis'
 });
-
-const effective = (count, max) => Math.min(count, max);
 
 function legacyFixedWindow(max, windowMs, now) {
   let start = now();
@@ -39,7 +57,7 @@ function legacyFixedWindow(max, windowMs, now) {
       count += 1;
       return count <= max;
     },
-    count: () => (now() - start >= windowMs ? 0 : effective(count, max))
+    count: () => (now() - start >= windowMs ? 0 : count)
   };
 }
 
@@ -141,7 +159,7 @@ export function systems({ createLiveUrlAdmissionController } = {}) {
   };
   if (typeof createLiveUrlAdmissionController === 'function') {
     out.controller = {
-      describe: 'createLiveUrlAdmissionController().tryAdmit with releaseFetchSlot() in the finally around preparePayload',
+      describe: 'createLiveUrlAdmissionController().tryAdmit, slot released when the fetch settles (what runWithFetchSlot does in its finally)',
       build: controllerSystem(createLiveUrlAdmissionController),
       releaseOn: 'fetch_complete',
       checkDoubleRelease: true
@@ -150,14 +168,37 @@ export function systems({ createLiveUrlAdmissionController } = {}) {
   return out;
 }
 
+function fixedWindowSpec() {
+  let global = { start: 0, count: 0 };
+  const hosts = new Map();
+  return {
+    roll(t) {
+      if (t - global.start >= LIMITS.windowMs) global = { start: t, count: 0 };
+      for (const [key, win] of hosts) if (t - win.start >= LIMITS.windowMs) hosts.delete(key);
+    },
+    admit(t, keys) {
+      this.roll(t);
+      global.count += 1;
+      for (const key of new Set(keys)) {
+        const win = hosts.get(key);
+        if (win) win.count += 1;
+        else hosts.set(key, { start: t, count: 1 });
+      }
+    },
+    global: () => global.count,
+    hosts: () => Object.fromEntries([...hosts].map(([key, win]) => [key, win.count])),
+    signature: () => JSON.stringify({ global, hosts: [...hosts].sort() })
+  };
+}
+
 function newWorld(system) {
   let t = 0;
   const now = () => t;
   const impl = system.build(LIMITS, now);
   const requests = REQUESTS.map(() => ({ phase: 'IDLE', releaseFetchSlot: null, released: false }));
-  const admits = new Map();
+  const admitted = fixedWindowSpec();
   let ticks = 0;
-  let admitsGlobal = 0;
+  let halfTicks = 0;
 
   function observe() {
     const o = impl.observe();
@@ -180,6 +221,7 @@ function newWorld(system) {
         if (system.checkDoubleRelease && r.released && r.phase !== 'FETCHING') list.push({ type: 'double_release', i });
       });
       if (ticks < MAX_TICKS) list.push({ type: 'window_tick' });
+      if (halfTicks < MAX_HALF_TICKS) list.push({ type: 'half_tick' });
       return list;
     },
     apply(action) {
@@ -193,8 +235,7 @@ function newWorld(system) {
           r.phase = 'FETCHING';
           r.releaseFetchSlot = outcome.releaseFetchSlot;
           r.released = false;
-          admitsGlobal += 1;
-          for (const key of rateLimitHostKeys(request.host)) admits.set(key, (admits.get(key) || 0) + 1);
+          admitted.admit(t, rateLimitHostKeys(request.host));
         } else {
           r.phase = 'REJECTED';
         }
@@ -209,21 +250,23 @@ function newWorld(system) {
       } else if (action.type === 'window_tick') {
         t += LIMITS.windowMs;
         ticks += 1;
-        admits.clear();
-        admitsGlobal = 0;
+      } else if (action.type === 'half_tick') {
+        t += LIMITS.windowMs / 2;
+        halfTicks += 1;
       }
+      admitted.roll(t);
       return { before, after: observe(), outcome };
     },
     signature() {
       return JSON.stringify({
         ticks,
+        halfTicks,
         obs: observe(),
         phases: requests.map((r) => `${r.phase}:${r.released ? 1 : 0}`),
-        admitsGlobal,
-        admits: [...admits.entries()].sort()
+        admitted: admitted.signature()
       });
     },
-    spec: () => ({ admitsGlobal, admits: Object.fromEntries(admits), phases: requests.map((r) => r.phase) })
+    spec: () => ({ admitsGlobal: admitted.global(), admits: admitted.hosts(), phases: requests.map((r) => r.phase) })
   };
   return world;
 }
@@ -269,7 +312,7 @@ export function checkTransition(action, step, spec) {
 }
 
 export function explore(system) {
-  const fmt = (a) => (a.type === 'window_tick' ? 'window_tick' : `${a.type}(${REQUESTS[a.i].id}:${REQUESTS[a.i].host})`);
+  const fmt = (a) => (a.i === undefined ? a.type : `${a.type}(${REQUESTS[a.i].id}:${REQUESTS[a.i].host})`);
   const replay = (trace) => {
     const world = newWorld(system);
     for (const a of trace) world.apply(a);

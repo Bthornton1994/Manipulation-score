@@ -13,15 +13,36 @@ export const COMMENT_GUARDED = Object.freeze([
   'scripts/poteto-lint.js'
 ]);
 
+const BACKSLASH = String.fromCharCode(92);
+
 export function maskNonCode(src) {
   const out = src.split('');
   const blank = (from, to) => {
     for (let k = from; k < to; k += 1) if (out[k] !== '\n') out[k] = ' ';
   };
+  const interpolations = [];
+  const templateText = (j) => {
+    while (j < src.length) {
+      if (src[j] === BACKSLASH) {
+        blank(j, j + 2);
+        j += 2;
+      } else if (src[j] === '`') {
+        return j + 1;
+      } else if (src[j] === '$' && src[j + 1] === '{') {
+        interpolations.push(0);
+        return j + 2;
+      } else {
+        blank(j, j + 1);
+        j += 1;
+      }
+    }
+    return j;
+  };
   let i = 0;
   while (i < src.length) {
     const c = src[i];
     const n = src[i + 1];
+    const top = interpolations.length - 1;
     if (c === '/' && n === '/') {
       const end = src.indexOf('\n', i);
       const stop = end === -1 ? src.length : end;
@@ -32,11 +53,24 @@ export function maskNonCode(src) {
       const stop = end === -1 ? src.length : end + 2;
       blank(i, stop);
       i = stop;
-    } else if (c === "'" || c === '"' || c === '`') {
+    } else if (c === "'" || c === '"') {
       let j = i + 1;
-      while (j < src.length && src[j] !== c) j += src[j] === '\\' ? 2 : 1;
+      while (j < src.length && src[j] !== c && src[j] !== '\n') j += src[j] === BACKSLASH ? 2 : 1;
       blank(i + 1, j);
       i = j + 1;
+    } else if (c === '`') {
+      i = templateText(i + 1);
+    } else if (c === '{' && top >= 0) {
+      interpolations[top] += 1;
+      i += 1;
+    } else if (c === '}' && top >= 0) {
+      if (interpolations[top] === 0) {
+        interpolations.pop();
+        i = templateText(i + 1);
+      } else {
+        interpolations[top] -= 1;
+        i += 1;
+      }
     } else {
       i += 1;
     }
@@ -58,7 +92,26 @@ function matchingClose(code, openIndex, open = '{', close = '}') {
   return -1;
 }
 
-const SPLIT_MUTATION = /\b(consumeLiveUrl|consumeLiveUrlHost)\s*\(|\bliveUrlConcurrency\s*\.\s*(tryEnter|exit)\s*\(|\bconfig\.limits\.(maxLiveUrlPerMinute|maxLiveUrlPerHostPerMinute|maxConcurrentLiveUrl)\b/g;
+function topLevelArgs(code, open, close) {
+  const args = [];
+  let depth = 0;
+  let start = open + 1;
+  for (let k = open + 1; k < close; k += 1) {
+    if ('([{'.includes(code[k])) depth += 1;
+    else if (')]}'.includes(code[k])) depth -= 1;
+    else if (code[k] === ',' && depth === 0) {
+      args.push({ text: code.slice(start, k), at: start });
+      start = k + 1;
+    }
+  }
+  if (code.slice(start, close).trim() !== '') args.push({ text: code.slice(start, close), at: start });
+  return args;
+}
+
+const ONLY_API = 'liveUrlAdmission.runWithFetchSlot(hostKeys, (fetchSlot) => preparePayload({ payload, config, fetchArticle, extractImpl, fetchSlot }))';
+
+const SPLIT_MUTATION =
+  /\b(consumeLiveUrl|consumeLiveUrlHost)\s*\(|\bliveUrlConcurrency\s*\.\s*(tryEnter|exit)\s*\(|\.\s*tryAdmit\s*\(|\breleaseFetchSlot\b|\bconfig\.limits\.(maxLiveUrlPerMinute|maxLiveUrlPerHostPerMinute|maxConcurrentLiveUrl)\b/g;
 
 export function lintSplitLiveUrlQuota(file, src) {
   let code = maskNonCode(src);
@@ -75,43 +128,55 @@ export function lintSplitLiveUrlQuota(file, src) {
       line: lineOf(src, m.index),
       rule: 'no-split-live-url-quota-mutation',
       message:
-        `\`${m[0].trim()}\` mutates or sizes one live-URL budget on its own, so a later gate can reject after an earlier counter was already burned (PR #172, #175, #199). ` +
-        'Fix: build the gates once with createLiveUrlAdmissionController({ maxGlobal, maxPerHost, maxConcurrent }) from media-lens/worker/rate-limit.js and admit with ' +
-        '`const admission = liveUrlAdmission.tryAdmit(hostKeys)`; it checks every gate before it changes any counter.'
+        `\`${m[0].trim()}\` spends or frees one live-URL budget outside the admission controller, so a later gate can reject after an earlier counter was burned (PR #172, #175, #199) or the slot can leak (PR #124). ` +
+        'Fix: build the gates once with createLiveUrlAdmissionController({ maxGlobal, maxPerHost, maxConcurrent }) from media-lens/worker/rate-limit.js and fetch only through ' +
+        `\`${ONLY_API}\`; it checks every gate before it changes any counter and frees the slot when the fetch settles.`
     });
   }
   return problems;
 }
 
+const SLOT_CALLBACK = /^\s*(?:\(\s*([A-Za-z_$][\w$]*)?\s*\)|([A-Za-z_$][\w$]*))\s*=>\s*preparePayload\s*\(\s*(\{[^()]*\})\s*\)\s*$/;
+
+function passesSlot(param, objectText) {
+  const fields = objectText
+    .slice(1, -1)
+    .split(',')
+    .map((f) => f.replace(/\s+/g, ''));
+  if (param === undefined) return false;
+  return fields.includes(`fetchSlot:${param}`) || (param === 'fetchSlot' && fields.includes('fetchSlot'));
+}
+
 export function lintFetchSlotScope(file, src) {
   const code = maskNonCode(src);
-  const prepare = code.indexOf('await preparePayload(');
-  const analyze = code.indexOf('await analyze(');
-  if (prepare === -1 || analyze === -1) return [];
-  const fix =
-    'Fix: scope the slot to the fetch only: `try { prepared = await preparePayload(...) } catch (err) { prepareError = err } finally { releaseFetchSlot(); }`, ' +
-    'then call analyze() after that block (PR #124 Codex P2).';
+  const fix = `Fix: fetch only through \`${ONLY_API}\` and call analyze() after it returns (PR #124 Codex P2).`;
   const problems = [];
-  const fin = code.slice(prepare).search(/\bfinally\s*\{/);
-  const finIndex = fin === -1 ? -1 : prepare + fin;
-  const finOpen = finIndex === -1 ? -1 : code.indexOf('{', finIndex);
-  const finBody = finOpen === -1 ? '' : code.slice(finOpen, matchingClose(code, finOpen) + 1);
-  if (finIndex === -1 || finIndex > analyze || !/\breleaseFetchSlot\s*\(\s*\)/.test(finBody)) {
-    problems.push({
-      file,
-      line: lineOf(src, prepare),
-      rule: 'no-raw-fetch-slot-held-across-analyze',
-      message: 'preparePayload() is not wrapped in a `finally` that calls releaseFetchSlot() before analyze(), so the live-URL fetch slot can stay held for the whole Jev analysis. ' + fix
-    });
+  const report = (index, message) => problems.push({ file, line: lineOf(src, index), rule: 'no-raw-fetch-slot-held-across-analyze', message: `${message} ${fix}` });
+
+  const calls = [...code.matchAll(/\bliveUrlAdmission\s*\.\s*runWithFetchSlot\s*\(/g)];
+  if (calls.length === 0) report(0, 'No liveUrlAdmission.runWithFetchSlot(...) call: the URL fetch is not scoped to an admission slot.');
+  for (const m of calls) {
+    const open = m.index + m[0].length - 1;
+    const close = matchingClose(code, open, '(', ')');
+    const args = close === -1 ? [] : topLevelArgs(code, open, close);
+    const callback = args[1];
+    const shape = callback && args.length === 2 ? SLOT_CALLBACK.exec(callback.text) : null;
+    if (!shape) {
+      report(callback ? callback.at : m.index, 'The runWithFetchSlot callback must be exactly one preparePayload({ ... }) call with no other calls, so analysis or a renamed helper cannot run while the slot is held.');
+    } else if (!passesSlot(shape[1] ?? shape[2], shape[3])) {
+      report(callback.at, 'The runWithFetchSlot callback must pass its slot to preparePayload as `fetchSlot`, or the URL fetch guard rejects it.');
+    }
   }
-  const afterAnalyze = code.slice(analyze);
-  for (const m of afterAnalyze.matchAll(/\breleaseFetchSlot\s*\(\s*\)|\.\s*exit\s*\(\s*\)/g)) {
-    problems.push({
-      file,
-      line: lineOf(src, analyze + m.index),
-      rule: 'no-raw-fetch-slot-held-across-analyze',
-      message: `\`${m[0]}\` releases a live-URL fetch slot after analyze() started, which holds it through Jev. ` + fix
-    });
+
+  const decl = /\bfunction\s+preparePayload\s*\(/.exec(code);
+  if (decl) {
+    const bodyOpen = code.indexOf('{', matchingClose(code, code.indexOf('(', decl.index), '(', ')'));
+    const body = code.slice(bodyOpen, matchingClose(code, bodyOpen) + 1);
+    const guard = body.search(/\bif\s*\(\s*!\s*isHeldFetchSlot\s*\(\s*fetchSlot\s*\)\s*\)/);
+    const fetchCall = body.search(/\bfetchArticleSafely\b/);
+    if (guard === -1 || (fetchCall !== -1 && guard > fetchCall)) {
+      report(decl.index, 'preparePayload() must reject a URL fetch with `if (!isHeldFetchSlot(fetchSlot)) throw ...` before calling fetchArticleSafely, so a call outside runWithFetchSlot cannot fetch without a slot.');
+    }
   }
   return problems;
 }

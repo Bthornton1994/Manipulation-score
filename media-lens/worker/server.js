@@ -40,7 +40,7 @@ import { clusterFromDocument, discoverStories } from './discovery/discover.js';
 import { parseArticleUrl } from './address-policy.js';
 import { ARTIFACT_KINDS, validate } from '../schema/validate.js';
 import { createAuditLogger, AUDIT_EVENTS } from './audit.js';
-import { createFixedWindowLimiter, createLiveUrlAdmissionController } from './rate-limit.js';
+import { createFixedWindowLimiter, createLiveUrlAdmissionController, isHeldFetchSlot } from './rate-limit.js';
 import { hostIsAllowlisted, rateLimitHostKeys, safeUrlAuditFields } from './host-key.js';
 import { createTypesafeBudget } from './typesafe-budget.js';
 import { buildBudgetWarnAlert, createAlertTransport, readAlertCredential } from './alert.js';
@@ -166,7 +166,7 @@ async function buildAdapters({ config, payload, classifierDevFetch }) {
   return { jevAdapter, newsjackAdapter, classifierDevAdapter };
 }
 
-async function preparePayload({ payload, config, fetchArticle, extractImpl }) {
+export async function preparePayload({ payload, config, fetchArticle, extractImpl, fetchSlot }) {
   if (config.mode === 'live' && payload.mode === 'pasted_text') {
     throw Object.assign(
       new Error('Live pasted-text analysis is disabled until a later privacy and security review.'),
@@ -216,6 +216,9 @@ async function preparePayload({ payload, config, fetchArticle, extractImpl }) {
         new Error('Live URL fetch is disabled until MEDIA_LENS_ENABLE_LIVE_URL=true is set. This is not a production-ready mode.'),
         { code: 'live_url_disabled' }
       );
+    }
+    if (!isHeldFetchSlot(fetchSlot)) {
+      throw new TypeError('URL fetch needs a held slot: call preparePayload only inside liveUrlAdmission.runWithFetchSlot(hostKeys, (fetchSlot) => preparePayload({ ..., fetchSlot }))');
     }
     // Connect-time pin: never call global fetch on a user-supplied URL.
     const fetched = await (fetchArticle || fetchArticleSafely)(payload.url, {
@@ -548,40 +551,40 @@ export function createServer(config = loadConfig(), options = {}) {
           return;
         }
 
-        let releaseFetchSlot = () => {};
+        const { consentAt } = resolveConsentAt(payload.consent_at);
+
+        let hostKeys = null;
         if (payload.mode === 'url') {
           const authorized = authorizeLiveUrl({ payload, config, audit });
           if (!authorized.ok) {
             sendJson(res, authorized.status, { error: authorized.error, message: authorized.message });
             return;
           }
-          const admission = liveUrlAdmission.tryAdmit(authorized.hostKeys);
-          if (!admission.admitted) {
-            const denial = LIVE_URL_DENIALS[admission.reason];
-            audit.emit(AUDIT_EVENTS.RATE_LIMIT, {
-              mode: config.mode,
-              input_mode: 'url',
-              error: 'rate_limited',
-              limiter: denial.limiter,
-              ...safeUrlAuditFields(payload.url)
-            });
-            sendJson(res, 429, { error: 'rate_limited', message: denial.message });
-            return;
-          }
-          releaseFetchSlot = admission.releaseFetchSlot;
+          hostKeys = authorized.hostKeys;
         }
 
-        const { consentAt } = resolveConsentAt(payload.consent_at);
-
-        let prepared;
+        let fetched;
         let prepareError = null;
         try {
-          prepared = await preparePayload({ payload, config, fetchArticle, extractImpl });
+          fetched = hostKeys
+            ? await liveUrlAdmission.runWithFetchSlot(hostKeys, (fetchSlot) => preparePayload({ payload, config, fetchArticle, extractImpl, fetchSlot }))
+            : { admitted: true, value: await preparePayload({ payload, config, fetchArticle, extractImpl }) };
         } catch (err) {
           prepareError = err;
-        } finally {
-          releaseFetchSlot();
         }
+        if (fetched && !fetched.admitted) {
+          const denial = LIVE_URL_DENIALS[fetched.reason];
+          audit.emit(AUDIT_EVENTS.RATE_LIMIT, {
+            mode: config.mode,
+            input_mode: 'url',
+            error: 'rate_limited',
+            limiter: denial.limiter,
+            ...safeUrlAuditFields(payload.url)
+          });
+          sendJson(res, 429, { error: 'rate_limited', message: denial.message });
+          return;
+        }
+        const prepared = fetched?.value;
         if (prepareError) {
           const err = prepareError;
           if (SSRF_ERROR_CODES.has(err.code)) {

@@ -27,24 +27,30 @@ async function handle() {
 }
 `;
 
-const FIXED_SHAPE = `
+const GUARDED_PREPARE = `
+async function preparePayload({ payload, fetchArticle, fetchSlot }) {
+  if (payload.mode === 'url') {
+    if (!isHeldFetchSlot(fetchSlot)) {
+      throw new TypeError('no slot');
+    }
+    return (fetchArticle || fetchArticleSafely)(payload.url);
+  }
+}
+`;
+
+const fixedShape = (callback) => `${GUARDED_PREPARE}
 const liveUrlAdmission = createLiveUrlAdmissionController({
   maxGlobal: config.limits.maxLiveUrlPerMinute,
   maxPerHost: config.limits.maxLiveUrlPerHostPerMinute,
   maxConcurrent: config.limits.maxConcurrentLiveUrl
 });
 async function handle() {
-  const admission = liveUrlAdmission.tryAdmit(hostKeys);
-  try {
-    prepared = await preparePayload({ payload });
-  } catch (err) {
-    prepareError = err;
-  } finally {
-    admission.releaseFetchSlot();
-  }
-  await analyze({ prepared });
+  const fetched = await liveUrlAdmission.runWithFetchSlot(hostKeys, ${callback});
+  await analyze({ prepared: fetched.value });
 }
 `;
+
+const FIXED_SHAPE = fixedShape('(fetchSlot) => preparePayload({ payload, config, fetchSlot })');
 
 test('no-split-live-url-quota-mutation flags every split budget mutation in the 1830401 shape and names the fix', () => {
   const problems = lintSplitLiveUrlQuota('server.js', BASELINE_1830401_SHAPE);
@@ -52,27 +58,69 @@ test('no-split-live-url-quota-mutation flags every split budget mutation in the 
   for (const p of problems) {
     assert.equal(p.rule, 'no-split-live-url-quota-mutation');
     assert.match(p.message, /createLiveUrlAdmissionController/);
-    assert.match(p.message, /tryAdmit\(hostKeys\)/);
+    assert.match(p.message, /runWithFetchSlot\(hostKeys, \(fetchSlot\) => preparePayload/);
   }
   assert.deepEqual(lintSplitLiveUrlQuota('server.js', FIXED_SHAPE), []);
 });
 
-test('no-raw-fetch-slot-held-across-analyze flags a slot released after analyze() and names the fix', () => {
+test('no-raw-fetch-slot-held-across-analyze flags the 1830401 shape and accepts the runWithFetchSlot shape', () => {
   const problems = lintFetchSlotScope('server.js', BASELINE_1830401_SHAPE);
-  assert.ok(problems.length >= 2);
+  assert.ok(problems.length >= 1);
   assert.ok(problems.every((p) => p.rule === 'no-raw-fetch-slot-held-across-analyze'));
-  assert.ok(problems.some((p) => p.line === 10), 'preparePayload without a releasing finally');
-  assert.ok(problems.some((p) => p.line === 18), 'exit() after analyze');
-  assert.ok(problems.every((p) => /finally \{ releaseFetchSlot\(\); \}/.test(p.message)));
+  assert.ok(problems.every((p) => /runWithFetchSlot\(hostKeys, \(fetchSlot\) => preparePayload/.test(p.message)));
   assert.deepEqual(lintFetchSlotScope('server.js', FIXED_SHAPE), []);
+  assert.deepEqual(lintFetchSlotScope('server.js', fixedShape('(slot) => preparePayload({ payload, fetchSlot: slot })')), []);
 });
 
-test('a releasing finally placed after analyze() still fails', () => {
-  const late = `
+test('Security bypass 1: a split mutation inside a template-literal interpolation is flagged', () => {
+  const src = 'const note = `spent ${consumeLiveUrl()} and ${`nested ${liveUrlConcurrency.tryEnter()}`}`;\n';
+  const problems = lintSplitLiveUrlQuota('server.js', src);
+  assert.equal(problems.length, 2);
+  assert.ok(maskNonCode('`text ${code} more`').includes('code'));
+  assert.equal(maskNonCode('`text ${code} more`').includes('text'), false);
+});
+
+test('Security bypass 2: raw tryAdmit with a separate releasing finally is flagged by both rules', () => {
+  const src = `${GUARDED_PREPARE}
+async function handle() {
+  const admission = liveUrlAdmission.tryAdmit(hostKeys);
   prepared = await preparePayload({ payload });
-  try { await analyze({ prepared }); } finally { releaseFetchSlot(); }
-  `;
-  assert.ok(lintFetchSlotScope('server.js', late).length > 0);
+  try { await other(); } finally { admission.releaseFetchSlot(); }
+  await analyze({ prepared });
+}
+`;
+  const split = lintSplitLiveUrlQuota('server.js', src);
+  assert.ok(split.some((p) => p.message.startsWith('`.tryAdmit(`')));
+  assert.ok(split.some((p) => p.message.startsWith('`releaseFetchSlot`')));
+  assert.ok(lintFetchSlotScope('server.js', src).some((p) => /No liveUrlAdmission\.runWithFetchSlot/.test(p.message)));
+});
+
+test('Security bypass 3: analysis or any other call inside the slot callback is flagged, whatever it is named', () => {
+  const held = [
+    'async (fetchSlot) => { const p = await preparePayload({ payload, fetchSlot }); return analyze({ prepared: p }); }',
+    '(fetchSlot) => fetchAndAnalyze(fetchSlot)',
+    '(fetchSlot) => preparePayload({ payload, fetchSlot: wrap(fetchSlot) })',
+    'async (fetchSlot) => analyze(await preparePayload({ payload, fetchSlot }))',
+    'prepareAndAnalyze'
+  ];
+  for (const callback of held) {
+    const problems = lintFetchSlotScope('server.js', fixedShape(callback));
+    assert.ok(problems.length > 0, callback);
+    assert.ok(problems.every((p) => p.rule === 'no-raw-fetch-slot-held-across-analyze'), callback);
+  }
+  const dropped = lintFetchSlotScope('server.js', fixedShape('() => preparePayload({ payload, config })'));
+  assert.ok(dropped.some((p) => /as `fetchSlot`/.test(p.message)));
+});
+
+test('removing or moving the preparePayload slot guard is flagged', () => {
+  const unguarded = FIXED_SHAPE.replace('if (!isHeldFetchSlot(fetchSlot)) {', 'if (false) {');
+  assert.ok(lintFetchSlotScope('server.js', unguarded).some((p) => /isHeldFetchSlot/.test(p.message)));
+  const late = FIXED_SHAPE.replace(
+    "    if (!isHeldFetchSlot(fetchSlot)) {\n      throw new TypeError('no slot');\n    }\n    return (fetchArticle || fetchArticleSafely)(payload.url);",
+    "    const r = (fetchArticle || fetchArticleSafely)(payload.url);\n    if (!isHeldFetchSlot(fetchSlot)) {\n      throw new TypeError('no slot');\n    }\n    return r;"
+  );
+  assert.notEqual(late, FIXED_SHAPE);
+  assert.ok(lintFetchSlotScope('server.js', late).some((p) => /isHeldFetchSlot/.test(p.message)));
 });
 
 test('identifiers inside comments and strings do not trip the structural rules', () => {

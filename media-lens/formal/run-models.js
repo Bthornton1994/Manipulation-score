@@ -15,7 +15,8 @@ const REQUIRED_CONTROLLER_COVERAGE = Object.freeze([
   'fetch_complete',
   'analyze_complete',
   'double_release',
-  'window_tick'
+  'window_tick',
+  'half_tick'
 ]);
 
 export async function loadController() {
@@ -67,5 +68,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     for (const f of failures) console.error(`  - ${f}`);
     process.exit(1);
   }
-  console.log('\nverify:models PASS: baseline bugs reproduced, controller holds I1-I5 on every reachable state');
+  console.log('\nverify:models PASS: baseline bugs reproduced, controller holds I1-I5 on every reachable state of this bounded model');
+  console.log('scope: controller only; server ordering is enforced by runWithFetchSlot, the preparePayload slot guard, poteto-lint and the loopback HTTP tests');
 }

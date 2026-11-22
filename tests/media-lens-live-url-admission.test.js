@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createServer } from '../media-lens/worker/server.js';
+import { createServer, preparePayload } from '../media-lens/worker/server.js';
 import { loadConfig } from '../media-lens/worker/config.js';
 import { createAuditLogger } from '../media-lens/worker/audit.js';
-import { createLiveUrlAdmissionController } from '../media-lens/worker/rate-limit.js';
+import { createLiveUrlAdmissionController, isHeldFetchSlot } from '../media-lens/worker/rate-limit.js';
 import { rateLimitHostKeys } from '../media-lens/worker/host-key.js';
 import { TRAFILATURA_VERSION } from '../media-lens/worker/trafilatura-extract.js';
 import { runModels } from '../media-lens/formal/run-models.js';
@@ -280,6 +280,162 @@ test('controller contract: denial changes nothing, admission commits all gates, 
   assert.throws(() => controller.tryAdmit([]), TypeError);
   t += 60_000;
   assert.deepEqual(controller.inspect(), { global: 0, hosts: {}, inFlight: 0 });
+});
+
+test('malformed limits throw at construction and 0 admits nothing', () => {
+  const base = { maxGlobal: 1, maxPerHost: 1, maxConcurrent: 1 };
+  for (const field of ['maxGlobal', 'maxPerHost', 'maxConcurrent', 'maxHostKeys']) {
+    for (const bad of [NaN, Infinity, -1, 0.5, '1', undefined]) {
+      if (field === 'maxHostKeys' && bad === undefined) continue;
+      assert.throws(() => createLiveUrlAdmissionController({ ...base, [field]: bad }), RangeError, `${field}=${String(bad)}`);
+    }
+  }
+  for (const windowMs of [0, -1, NaN, Infinity, '60000']) {
+    assert.throws(() => createLiveUrlAdmissionController({ ...base, windowMs }), RangeError, `windowMs=${String(windowMs)}`);
+  }
+  for (const now of [0, 'Date.now', null]) {
+    assert.throws(() => createLiveUrlAdmissionController({ ...base, now }), TypeError);
+  }
+  for (const [field, reason] of [['maxGlobal', 'global_rate_limit'], ['maxPerHost', 'host_rate_limit'], ['maxConcurrent', 'concurrency_limit']]) {
+    const controller = createLiveUrlAdmissionController({ ...base, [field]: 0, now: () => 0 });
+    assert.deepEqual(controller.tryAdmit(['a.example']), { admitted: false, reason });
+    assert.deepEqual(controller.inspect(), { global: 0, hosts: {}, inFlight: 0 });
+  }
+  const noKeys = createLiveUrlAdmissionController({ ...base, maxHostKeys: 0, now: () => 0 });
+  assert.deepEqual(noKeys.tryAdmit(['a.example']), { admitted: false, reason: 'host_rate_limit' });
+});
+
+test('a full host-key map fails closed without spending global quota', () => {
+  const controller = createLiveUrlAdmissionController({ maxGlobal: 10, maxPerHost: 5, maxConcurrent: 10, maxHostKeys: 2, now: () => 0 });
+  assert.equal(controller.tryAdmit(['a.example', 'b.example']).admitted, true);
+  assert.deepEqual(controller.tryAdmit(['c.example']), { admitted: false, reason: 'host_rate_limit' });
+  assert.deepEqual(controller.tryAdmit(['a.example', 'c.example']), { admitted: false, reason: 'host_rate_limit' });
+  assert.deepEqual(controller.inspect(), { global: 1, hosts: { 'a.example': 1, 'b.example': 1 }, inFlight: 1 });
+  assert.equal(controller.tryAdmit(['a.example']).admitted, true, 'known keys still admit while the map is full');
+});
+
+test('duplicate host keys count once and malformed host keys throw', () => {
+  const controller = createLiveUrlAdmissionController({ maxGlobal: 10, maxPerHost: 1, maxConcurrent: 10, maxHostKeys: 1, now: () => 0 });
+  assert.equal(controller.tryAdmit(['a.example', 'a.example']).admitted, true);
+  assert.deepEqual(controller.inspect().hosts, { 'a.example': 1 });
+  for (const bad of [[], [''], [1], ['a.example', null], 'a.example', undefined]) {
+    assert.throws(() => controller.tryAdmit(bad), TypeError, JSON.stringify(bad));
+  }
+  assert.equal(controller.inspect().global, 1);
+});
+
+test('host windows expire on their own schedule and each admission reads the clock once', () => {
+  let t = 0;
+  let reads = 0;
+  const controller = createLiveUrlAdmissionController({
+    maxGlobal: 100,
+    maxPerHost: 1,
+    maxConcurrent: 100,
+    windowMs: 1000,
+    now: () => {
+      reads += 1;
+      return t;
+    }
+  });
+  reads = 0;
+  assert.equal(controller.tryAdmit(['a.example']).admitted, true);
+  assert.equal(reads, 1, 'one clock sample per admission');
+  t = 500;
+  assert.equal(controller.tryAdmit(['b.example']).admitted, true);
+  t = 999;
+  assert.equal(controller.tryAdmit(['a.example']).admitted, false);
+  t = 1000;
+  assert.equal(controller.tryAdmit(['a.example']).admitted, true, 'a.example window opened at 0');
+  assert.equal(controller.tryAdmit(['b.example']).admitted, false, 'b.example window opened at 500 and is still live');
+  t = 1500;
+  assert.equal(controller.tryAdmit(['b.example']).admitted, true);
+
+  let tick = 0;
+  const advancing = createLiveUrlAdmissionController({ maxGlobal: 1, maxPerHost: 1, maxConcurrent: 1, windowMs: 1, now: () => (tick += 1) });
+  assert.equal(advancing.tryAdmit(['a.example']).admitted, true, 'gates must agree on one timestamp even when the clock moves on every read');
+});
+
+test('a stale double release cannot free a slot owned by a second request', () => {
+  const controller = createLiveUrlAdmissionController({ maxGlobal: 10, maxPerHost: 10, maxConcurrent: 1, now: () => 0 });
+  const first = controller.tryAdmit(['a.example']);
+  first.releaseFetchSlot();
+  const second = controller.tryAdmit(['b.example']);
+  assert.equal(second.admitted, true);
+  first.releaseFetchSlot();
+  assert.equal(controller.inspect().inFlight, 1);
+  assert.deepEqual(controller.tryAdmit(['c.example']), { admitted: false, reason: 'concurrency_limit' });
+  second.releaseFetchSlot();
+  assert.equal(controller.inspect().inFlight, 0);
+});
+
+test('runWithFetchSlot frees the slot after a sync throw, an async rejection or a return, and slots cannot be forged or reused', async () => {
+  const controller = createLiveUrlAdmissionController({ maxGlobal: 10, maxPerHost: 10, maxConcurrent: 1, now: () => 0 });
+  await assert.rejects(controller.runWithFetchSlot(['a.example'], () => {
+    throw new Error('sync');
+  }), /sync/);
+  assert.equal(controller.inspect().inFlight, 0);
+  await assert.rejects(controller.runWithFetchSlot(['a.example'], async () => {
+    throw new Error('async');
+  }), /async/);
+  assert.equal(controller.inspect().inFlight, 0);
+
+  let captured;
+  const result = await controller.runWithFetchSlot(['a.example'], (slot) => {
+    captured = slot;
+    assert.equal(isHeldFetchSlot(slot), true);
+    assert.equal(controller.inspect().inFlight, 1);
+    return 'ok';
+  });
+  assert.deepEqual(result, { admitted: true, value: 'ok' });
+  assert.equal(controller.inspect().inFlight, 0);
+  assert.equal(isHeldFetchSlot(captured), false, 'a settled slot is no longer held');
+  assert.equal(isHeldFetchSlot({ held: true }), false, 'a look-alike slot is rejected');
+  assert.throws(() => {
+    captured.held = true;
+  }, TypeError);
+
+  await assert.rejects(controller.runWithFetchSlot(['a.example'], 'not a function'), TypeError);
+  assert.deepEqual(controller.inspect().global, 3, 'a missing callback spends nothing');
+
+  const exhausted = createLiveUrlAdmissionController({ maxGlobal: 0, maxPerHost: 1, maxConcurrent: 1, now: () => 0 });
+  let ran = false;
+  assert.deepEqual(await exhausted.runWithFetchSlot(['a.example'], () => (ran = true)), { admitted: false, reason: 'global_rate_limit' });
+  assert.equal(ran, false);
+});
+
+test('preparePayload refuses a URL fetch outside runWithFetchSlot', async () => {
+  const config = liveUrlConfig({}, {});
+  let fetched = false;
+  const fetchArticle = async () => {
+    fetched = true;
+    return fetchFails();
+  };
+  await assert.rejects(preparePayload({ payload: url('a.example'), config, fetchArticle }), /held slot/);
+  let leaked;
+  const controller = createLiveUrlAdmissionController({ maxGlobal: 10, maxPerHost: 10, maxConcurrent: 1, now: () => 0 });
+  await controller.runWithFetchSlot(['a.example'], (slot) => (leaked = slot));
+  await assert.rejects(preparePayload({ payload: url('a.example'), config, fetchArticle, fetchSlot: leaked }), /held slot/);
+  await assert.rejects(preparePayload({ payload: url('a.example'), config, fetchArticle, fetchSlot: { held: true } }), /held slot/);
+  assert.equal(fetched, false);
+});
+
+test('a synchronous fetch throw over HTTP still frees the slot for the next request', async () => {
+  const config = liveUrlConfig({}, { maxLiveUrlPerMinute: 10, maxLiveUrlPerHostPerMinute: 10, maxConcurrentLiveUrl: 1 });
+  const server = await listen(
+    createServer(config, {
+      auditLogger: createAuditLogger({ write: () => {} }),
+      fetchArticle: (target) => {
+        if (target.includes('boom.example')) throw new Error('sync unexpected');
+        return fetchFails();
+      }
+    })
+  );
+  try {
+    await requestJson(server, url('boom.example'));
+    assert.equal((await requestJson(server, url('beta.example'))).status, 200);
+  } finally {
+    server.close();
+  }
 });
 
 test('verify:models reproduces every baseline bug and finds no controller violation', async () => {

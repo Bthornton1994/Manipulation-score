@@ -435,12 +435,15 @@ test('one fetch slot allows exactly one URL fetch, even when two preparePayload 
   const outcome = await controller.runWithFetchSlot(rateLimitHostKeys('a.example'), async (fetchSlot) => {
     const first = preparePayload({ payload: url('a.example'), config, fetchArticle, fetchSlot });
     const second = preparePayload({ payload: url('a.example'), config, fetchArticle, fetchSlot });
-    const settledSecond = await Promise.allSettled([second]);
+    const settled = Promise.allSettled([first, second]);
+    await new Promise((resolve) => setImmediate(resolve));
+    const fetchesWhileFirstInFlight = fetches;
     gate.resolve();
-    return [...(await Promise.allSettled([first])), ...settledSecond];
+    return [...(await settled), fetchesWhileFirstInFlight];
   });
   assert.equal(outcome.admitted, true);
-  const [first, second] = outcome.value;
+  const [first, second, fetchesWhileFirstInFlight] = outcome.value;
+  assert.equal(fetchesWhileFirstInFlight, 1, 'the second call must not start a fetch while the first holds the slot');
   assert.equal(first.status, 'rejected');
   assert.equal(first.reason.code, 'FETCH_ERROR');
   assert.equal(second.status, 'rejected');

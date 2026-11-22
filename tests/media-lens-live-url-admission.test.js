@@ -1,0 +1,287 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createServer } from '../media-lens/worker/server.js';
+import { loadConfig } from '../media-lens/worker/config.js';
+import { createAuditLogger } from '../media-lens/worker/audit.js';
+import { createLiveUrlAdmissionController } from '../media-lens/worker/rate-limit.js';
+import { rateLimitHostKeys } from '../media-lens/worker/host-key.js';
+import { TRAFILATURA_VERSION } from '../media-lens/worker/trafilatura-extract.js';
+import { runModels } from '../media-lens/formal/run-models.js';
+
+function requestJson(server, body) {
+  return new Promise((resolve, reject) => {
+    const { address, port } = server.address();
+    const payload = JSON.stringify(body);
+    const req = http.request(
+      {
+        host: address,
+        port,
+        method: 'POST',
+        path: '/analyze',
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) }
+      },
+      (res) => {
+        let raw = '';
+        res.on('data', (chunk) => (raw += chunk));
+        res.on('end', () => {
+          let parsed = raw;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {}
+          resolve({ status: res.statusCode, body: parsed });
+        });
+      }
+    );
+    req.on('error', reject);
+    req.end(payload);
+  });
+}
+
+async function listen(server) {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  return server;
+}
+
+function liveUrlConfig(env, limits) {
+  const config = loadConfig({
+    MEDIA_LENS_MODE: 'live',
+    MEDIA_LENS_ENABLE_LIVE: 'true',
+    MEDIA_LENS_ENABLE_LIVE_URL: 'true',
+    MEDIA_LENS_TYPESAFE_API_KEY: 'sk-test-key-not-for-logs',
+    MEDIA_LENS_PORT: '0',
+    ...env
+  });
+  config.limits = { ...config.limits, maxAnalysesPerMinute: 100, ...limits };
+  return config;
+}
+
+function collectAudit() {
+  const lines = [];
+  return {
+    logger: createAuditLogger({ write: (line) => lines.push(line) }),
+    rateLimits: () => lines.map((line) => JSON.parse(line)).filter((e) => e.event === 'rate_limit').map((e) => e.limiter)
+  };
+}
+
+const fetchFails = async () => {
+  throw Object.assign(new Error('mocked fetch failure'), { code: 'FETCH_ERROR' });
+};
+
+const url = (host) => ({ user_asserted_public: true, mode: 'url', url: `https://${host}/article` });
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => (resolve = r));
+  return { promise, resolve };
+}
+
+test('PR #175/#199: a per-host 429 leaves the worker-wide live-URL quota untouched', async () => {
+  const audit = collectAudit();
+  const config = liveUrlConfig({}, { maxLiveUrlPerMinute: 3, maxLiveUrlPerHostPerMinute: 1, maxConcurrentLiveUrl: 1 });
+  const server = await listen(createServer(config, { auditLogger: audit.logger, fetchArticle: fetchFails }));
+  try {
+    assert.equal((await requestJson(server, url('www.alpha.example'))).status, 200);
+    const sibling = await requestJson(server, url('news.alpha.example'));
+    assert.equal(sibling.status, 429);
+    assert.equal(sibling.body.error, 'rate_limited');
+    assert.equal(sibling.body.message, 'Too many live URL attempts for this host. Wait a minute and try again.');
+    assert.equal((await requestJson(server, url('beta.example'))).status, 200);
+    assert.equal((await requestJson(server, url('gamma.example'))).status, 200, 'the host 429 must not have spent a global slot');
+    const fourth = await requestJson(server, url('delta.example'));
+    assert.equal(fourth.status, 429);
+    assert.equal(fourth.body.message, 'Too many live URL attempts. Wait a minute and try again.');
+    assert.deepEqual(audit.rateLimits(), ['live_url_host', 'live_url']);
+  } finally {
+    server.close();
+  }
+});
+
+test('PR #172: a concurrency 429 spends neither global nor per-host quota', async () => {
+  const audit = collectAudit();
+  const gate = deferred();
+  const entered = deferred();
+  const config = liveUrlConfig({}, { maxLiveUrlPerMinute: 2, maxLiveUrlPerHostPerMinute: 1, maxConcurrentLiveUrl: 1 });
+  const server = await listen(
+    createServer(config, {
+      auditLogger: audit.logger,
+      fetchArticle: async (target) => {
+        if (target.includes('slow.example')) {
+          entered.resolve();
+          await gate.promise;
+        }
+        return fetchFails();
+      }
+    })
+  );
+  try {
+    const slow = requestJson(server, url('slow.example'));
+    await entered.promise;
+    const busy = await requestJson(server, url('beta.example'));
+    assert.equal(busy.status, 429);
+    assert.equal(busy.body.message, 'A live URL fetch is already in progress on this worker.');
+    gate.resolve();
+    assert.equal((await slow).status, 200);
+    assert.equal((await requestJson(server, url('beta.example'))).status, 200, 'beta.example host quota and the second global slot must be unspent');
+    assert.deepEqual(audit.rateLimits(), ['live_url_concurrent']);
+  } finally {
+    gate.resolve();
+    server.close();
+  }
+});
+
+test('PR #127: URLs rejected by parse, SSRF policy or allowlist spend no live-URL quota', async () => {
+  const config = liveUrlConfig({ MEDIA_LENS_URL_ALLOWLIST: 'allowed.example' }, { maxLiveUrlPerMinute: 1, maxLiveUrlPerHostPerMinute: 1, maxConcurrentLiveUrl: 1 });
+  const server = await listen(createServer(config, { auditLogger: createAuditLogger({ write: () => {} }), fetchArticle: fetchFails }));
+  try {
+    for (const rejected of ['https://denied.example/a', 'ftp://allowed.example/a', 'http://127.0.0.1/secret', 'not a url']) {
+      const res = await requestJson(server, { user_asserted_public: true, mode: 'url', url: rejected });
+      assert.equal(res.status, 400, `${rejected} should be rejected before admission`);
+    }
+    assert.equal((await requestJson(server, url('allowed.example'))).status, 200);
+    assert.equal((await requestJson(server, url('allowed.example'))).status, 429);
+  } finally {
+    server.close();
+  }
+});
+
+test('kill switch rejects URL mode without spending quota', async () => {
+  const config = liveUrlConfig({ MEDIA_LENS_KILL_SWITCH: 'true' }, { maxLiveUrlPerMinute: 1, maxLiveUrlPerHostPerMinute: 1, maxConcurrentLiveUrl: 1 });
+  let fetchHits = 0;
+  const server = await listen(
+    createServer(config, {
+      auditLogger: createAuditLogger({ write: () => {} }),
+      fetchArticle: async () => {
+        fetchHits += 1;
+        return fetchFails();
+      }
+    })
+  );
+  try {
+    for (let i = 0; i < 3; i += 1) {
+      const res = await requestJson(server, url('beta.example'));
+      assert.notEqual(res.status, 200);
+      assert.notEqual(res.status, 429, 'a kill-switch rejection must come before admission, never as a rate limit');
+    }
+    assert.equal(fetchHits, 0);
+  } finally {
+    server.close();
+  }
+});
+
+test('PR #124 (Codex P2): the fetch slot is released before Jev analysis starts', async () => {
+  const providerEntered = deferred();
+  const providerGate = deferred();
+  let providerCalls = 0;
+  const provider = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', async () => {
+      providerCalls += 1;
+      providerEntered.resolve();
+      await providerGate.promise;
+      const options = ['loaded_moralized', 'fear_threat', 'urgency', 'false_dilemma', 'identity_ingroup', 'scapegoating_dehumanizing',
+        'certainty_beyond_evidence', 'vague_authority', 'anecdote_generalization', 'bandwagon', 'adversarial_conflict_framing', 'none'];
+      const probabilities = Object.fromEntries(options.map((o) => [o, o === 'none' ? 0.89 : 0.01]));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        model: 'jev-1.13.0',
+        answers: {
+          influence_signal: { type: 'choice', choice: 'none', probabilities, confidence: 0.89 },
+          is_quoted_or_attributed: { type: 'noul', noul: 0.05 }
+        }
+      }));
+    });
+  });
+  await listen(provider);
+  const paragraphs = [
+    'The regional transport authority published its annual maintenance report on Tuesday, covering bridges, tunnels, and ferry piers across the district.',
+    'The report lists inspection dates for each structure and notes which repairs were completed during the year and which were moved to the next budget cycle.',
+    'Engineers inspected the main suspension cables twice and recorded the results in the authority public asset register for the coming year.'
+  ];
+  const html = `<!doctype html><html lang="en"><head><title>Maintenance report</title></head><body><main><article>${paragraphs.map((p) => `<p>${p}</p>`).join('')}</article></main></body></html>`;
+  const config = liveUrlConfig(
+    { MEDIA_LENS_TYPESAFE_BASE_URL: `http://127.0.0.1:${provider.address().port}` },
+    { maxLiveUrlPerMinute: 10, maxLiveUrlPerHostPerMinute: 10, maxConcurrentLiveUrl: 1 }
+  );
+  const server = await listen(
+    createServer(config, {
+      auditLogger: createAuditLogger({ write: () => {} }),
+      typesafeBudget: {
+        isStoreUnavailable: () => false,
+        isStopped: () => false,
+        wouldExceed: () => false,
+        recordCalls: () => ({ shouldWarn: false })
+      },
+      extractImpl: async () => ({
+        status: 'ok',
+        text: paragraphs.join('\n'),
+        title: 'Maintenance report',
+        extractor_version: TRAFILATURA_VERSION,
+        detected_language: 'en',
+        html_lang: 'en'
+      }),
+      fetchArticle: async (target) => {
+        if (target.includes('analyzing.example')) {
+          return { html, contentType: 'text/html', fetchStatus: '200', fetchedAt: new Date().toISOString() };
+        }
+        return fetchFails();
+      }
+    })
+  );
+  try {
+    const analyzing = requestJson(server, url('analyzing.example'));
+    await providerEntered.promise;
+    const next = await requestJson(server, url('next.example'));
+    assert.equal(next.status, 200, `a second fetch must be admitted while the first is in Jev analysis, got ${next.status} ${JSON.stringify(next.body)}`);
+    providerGate.resolve();
+    assert.equal((await analyzing).status, 200);
+    assert.ok(providerCalls > 0);
+  } finally {
+    providerGate.resolve();
+    server.close();
+    provider.close();
+  }
+});
+
+test('an unexpected fetch exception still frees the slot for the next request', async () => {
+  const config = liveUrlConfig({}, { maxLiveUrlPerMinute: 10, maxLiveUrlPerHostPerMinute: 10, maxConcurrentLiveUrl: 1 });
+  const server = await listen(
+    createServer(config, {
+      auditLogger: createAuditLogger({ write: () => {} }),
+      fetchArticle: async (target) => {
+        if (target.includes('boom.example')) throw new Error('unexpected');
+        return fetchFails();
+      }
+    })
+  );
+  try {
+    await requestJson(server, url('boom.example'));
+    assert.equal((await requestJson(server, url('beta.example'))).status, 200);
+  } finally {
+    server.close();
+  }
+});
+
+test('controller contract: denial changes nothing, admission commits all gates, release is idempotent', () => {
+  let t = 0;
+  const controller = createLiveUrlAdmissionController({ maxGlobal: 2, maxPerHost: 1, maxConcurrent: 1, now: () => t });
+  const a = controller.tryAdmit(rateLimitHostKeys('www.alpha.example'));
+  assert.equal(a.admitted, true);
+  const before = controller.inspect();
+  assert.deepEqual(controller.tryAdmit(rateLimitHostKeys('news.alpha.example')), { admitted: false, reason: 'host_rate_limit' });
+  assert.deepEqual(controller.tryAdmit(rateLimitHostKeys('beta.example')), { admitted: false, reason: 'concurrency_limit' });
+  assert.deepEqual(controller.inspect(), before);
+  a.releaseFetchSlot();
+  a.releaseFetchSlot();
+  assert.equal(controller.inspect().inFlight, 0);
+  assert.throws(() => controller.tryAdmit([]), TypeError);
+  t += 60_000;
+  assert.deepEqual(controller.inspect(), { global: 0, hosts: {}, inFlight: 0 });
+});
+
+test('verify:models reproduces every baseline bug and finds no controller violation', async () => {
+  assert.deepEqual(await runModels({ log: () => {} }), []);
+});

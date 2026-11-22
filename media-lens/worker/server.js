@@ -40,7 +40,7 @@ import { clusterFromDocument, discoverStories } from './discovery/discover.js';
 import { parseArticleUrl } from './address-policy.js';
 import { ARTIFACT_KINDS, validate } from '../schema/validate.js';
 import { createAuditLogger, AUDIT_EVENTS } from './audit.js';
-import { createFixedWindowLimiter, createKeyedFixedWindowLimiter, createConcurrencyGate } from './rate-limit.js';
+import { createFixedWindowLimiter, createLiveUrlAdmissionController } from './rate-limit.js';
 import { hostIsAllowlisted, rateLimitHostKeys, safeUrlAuditFields } from './host-key.js';
 import { createTypesafeBudget } from './typesafe-budget.js';
 import { buildBudgetWarnAlert, createAlertTransport, readAlertCredential } from './alert.js';
@@ -279,7 +279,7 @@ function requireLiveModeReady(config) {
   }
 }
 
-function liveUrlGate({ payload, config, audit, consumeLiveUrl, consumeLiveUrlHost }) {
+function authorizeLiveUrl({ payload, config, audit }) {
   const flags = effectiveLiveFlags(config);
   const urlFields = safeUrlAuditFields(payload.url);
   // Fixture workers reject URL mode as URL_MODE_REQUIRES_LIVE before the
@@ -319,8 +319,6 @@ function liveUrlGate({ payload, config, audit, consumeLiveUrl, consumeLiveUrlHos
     };
   }
 
-  // Authorize the URL (parse + allowlist) before burning live-URL budgets.
-  // Rejected SSRF/allowlist attempts must not lock out legitimate fetches.
   let parsedHost = null;
   try {
     parsedHost = parseArticleUrl(payload.url).bareHost;
@@ -348,33 +346,14 @@ function liveUrlGate({ payload, config, audit, consumeLiveUrl, consumeLiveUrlHos
     return { error: 'live_url_not_allowlisted', status: 400, message: 'This host is not on the operator URL allowlist.' };
   }
 
-  if (!consumeLiveUrl()) {
-    audit.emit(AUDIT_EVENTS.RATE_LIMIT, {
-      mode: config.mode,
-      input_mode: 'url',
-      error: 'rate_limited',
-      limiter: 'live_url',
-      ...urlFields
-    });
-    return { error: 'rate_limited', status: 429, message: 'Too many live URL attempts. Wait a minute and try again.' };
-  }
-
-  const hostKeys = rateLimitHostKeys(parsedHost);
-  for (const key of hostKeys) {
-    if (!consumeLiveUrlHost(key)) {
-      audit.emit(AUDIT_EVENTS.RATE_LIMIT, {
-        mode: config.mode,
-        input_mode: 'url',
-        error: 'rate_limited',
-        limiter: 'live_url_host',
-        ...urlFields
-      });
-      return { error: 'rate_limited', status: 429, message: 'Too many live URL attempts for this host. Wait a minute and try again.' };
-    }
-  }
-
-  return { ok: true };
+  return { ok: true, hostKeys: rateLimitHostKeys(parsedHost) };
 }
+
+const LIVE_URL_DENIALS = Object.freeze({
+  global_rate_limit: { limiter: 'live_url', message: 'Too many live URL attempts. Wait a minute and try again.' },
+  host_rate_limit: { limiter: 'live_url_host', message: 'Too many live URL attempts for this host. Wait a minute and try again.' },
+  concurrency_limit: { limiter: 'live_url_concurrent', message: 'A live URL fetch is already in progress on this worker.' }
+});
 
 /**
  * Create (but do not start) the Media Lens worker HTTP server.
@@ -409,9 +388,11 @@ export function createServer(config = loadConfig(), options = {}) {
   const checkRateLimit = createFixedWindowLimiter(config.limits.maxAnalysesPerMinute);
   const checkDiscoveryRate = createFixedWindowLimiter(config.limits.maxStoryDiscoveryPerMinute);
   let latestDiscovery = null;
-  const consumeLiveUrl = createFixedWindowLimiter(config.limits.maxLiveUrlPerMinute);
-  const consumeLiveUrlHost = createKeyedFixedWindowLimiter(config.limits.maxLiveUrlPerHostPerMinute);
-  const liveUrlConcurrency = createConcurrencyGate(config.limits.maxConcurrentLiveUrl);
+  const liveUrlAdmission = createLiveUrlAdmissionController({
+    maxGlobal: config.limits.maxLiveUrlPerMinute,
+    maxPerHost: config.limits.maxLiveUrlPerHostPerMinute,
+    maxConcurrent: config.limits.maxConcurrentLiveUrl
+  });
   const narrowRateLimiter =
     options.narrowShadowRateLimiter ||
     createNarrowRateLimiter({ perMinute: config.jevShadowNarrow?.rateLimitPerMinute ?? null });
@@ -567,37 +548,42 @@ export function createServer(config = loadConfig(), options = {}) {
           return;
         }
 
+        let releaseFetchSlot = () => {};
         if (payload.mode === 'url') {
-          const gate = liveUrlGate({ payload, config, audit, consumeLiveUrl, consumeLiveUrlHost });
-          if (!gate.ok) {
-            sendJson(res, gate.status, { error: gate.error, message: gate.message });
+          const authorized = authorizeLiveUrl({ payload, config, audit });
+          if (!authorized.ok) {
+            sendJson(res, authorized.status, { error: authorized.error, message: authorized.message });
             return;
           }
-        }
-
-        const { consentAt } = resolveConsentAt(payload.consent_at);
-
-        let heldLiveUrlSlot = false;
-        if (payload.mode === 'url') {
-          if (!liveUrlConcurrency.tryEnter()) {
+          const admission = liveUrlAdmission.tryAdmit(authorized.hostKeys);
+          if (!admission.admitted) {
+            const denial = LIVE_URL_DENIALS[admission.reason];
             audit.emit(AUDIT_EVENTS.RATE_LIMIT, {
               mode: config.mode,
               input_mode: 'url',
               error: 'rate_limited',
-              limiter: 'live_url_concurrent',
+              limiter: denial.limiter,
               ...safeUrlAuditFields(payload.url)
             });
-            sendJson(res, 429, { error: 'rate_limited', message: 'A live URL fetch is already in progress on this worker.' });
+            sendJson(res, 429, { error: 'rate_limited', message: denial.message });
             return;
           }
-          heldLiveUrlSlot = true;
+          releaseFetchSlot = admission.releaseFetchSlot;
         }
 
+        const { consentAt } = resolveConsentAt(payload.consent_at);
+
         let prepared;
+        let prepareError = null;
         try {
           prepared = await preparePayload({ payload, config, fetchArticle, extractImpl });
         } catch (err) {
-          if (heldLiveUrlSlot) liveUrlConcurrency.exit();
+          prepareError = err;
+        } finally {
+          releaseFetchSlot();
+        }
+        if (prepareError) {
+          const err = prepareError;
           if (SSRF_ERROR_CODES.has(err.code)) {
             audit.emit(AUDIT_EVENTS.SSRF_BLOCK, {
               mode: config.mode,
@@ -657,136 +643,132 @@ export function createServer(config = loadConfig(), options = {}) {
           return;
         }
 
-        try {
-          const { jevAdapter, newsjackAdapter, classifierDevAdapter } = await buildAdapters({
-            config,
-            payload,
-            classifierDevFetch
-          });
+        const { jevAdapter, newsjackAdapter, classifierDevAdapter } = await buildAdapters({
+          config,
+          payload,
+          classifierDevFetch
+        });
 
-          const shadowEnabled = config.jevShadow?.enabled === true;
-          const shadowCapture = shadowEnabled ? createJevAnswerCapture() : null;
-          const jevForAnalyze = shadowCapture ? shadowCapture.wrap(jevAdapter) : jevAdapter;
+        const shadowEnabled = config.jevShadow?.enabled === true;
+        const shadowCapture = shadowEnabled ? createJevAnswerCapture() : null;
+        const jevForAnalyze = shadowCapture ? shadowCapture.wrap(jevAdapter) : jevAdapter;
 
-          const rawGraph = await analyze({
-            prepared,
-            config,
-            jevAdapter: jevForAnalyze,
-            newsjackAdapter,
-            classifierDevAdapter,
-            typesafeBudget,
-            userAssertedPublic: true,
-            consentAt,
-            disclosureShown: true
-          });
+        const rawGraph = await analyze({
+          prepared,
+          config,
+          jevAdapter: jevForAnalyze,
+          newsjackAdapter,
+          classifierDevAdapter,
+          typesafeBudget,
+          userAssertedPublic: true,
+          consentAt,
+          disclosureShown: true
+        });
 
-          if (jevAdapter.mode === 'live' && (rawGraph.engine?.jev?.calls || 0) > 0) {
-            const budgetRecord = typesafeBudget.recordCalls(rawGraph.engine.jev.calls);
-            if (budgetRecord.shouldWarn) {
-              const alertMessage = buildBudgetWarnAlert({
-                estimatedUsd: budgetRecord.estimatedUsd,
-                warnUsd: config.typesafeBudget.warnUsd,
-                stopUsd: config.typesafeBudget.stopUsd,
-                basis: budgetRecord.basis,
-                calculationInputs: budgetRecord.calculationInputs
-              });
-              alertTransport.send(alertMessage).catch(() => {});
-            }
+        if (jevAdapter.mode === 'live' && (rawGraph.engine?.jev?.calls || 0) > 0) {
+          const budgetRecord = typesafeBudget.recordCalls(rawGraph.engine.jev.calls);
+          if (budgetRecord.shouldWarn) {
+            const alertMessage = buildBudgetWarnAlert({
+              estimatedUsd: budgetRecord.estimatedUsd,
+              warnUsd: config.typesafeBudget.warnUsd,
+              stopUsd: config.typesafeBudget.stopUsd,
+              basis: budgetRecord.basis,
+              calculationInputs: budgetRecord.calculationInputs
+            });
+            alertTransport.send(alertMessage).catch(() => {});
           }
+        }
 
-          // H1: never serve a document that fails its own schema.
-          const graph = await validateOrAbstain({ graph: rawGraph, prepared, config, consentAt });
+        // H1: never serve a document that fails its own schema.
+        const graph = await validateOrAbstain({ graph: rawGraph, prepared, config, consentAt });
 
-          audit.emit(AUDIT_EVENTS.ANALYZE_COMPLETE, {
+        audit.emit(AUDIT_EVENTS.ANALYZE_COMPLETE, {
+          mode: config.mode,
+          input_mode: payload.mode,
+          status: 200,
+          duration_ms: Date.now() - startedAt,
+          jev_calls: graph.engine?.jev?.calls ?? 0,
+          jev_failures: graph.engine?.jev?.failures ?? 0,
+          model_match: graph.engine?.jev?.model_match ?? null,
+          abstention_count: Array.isArray(graph.abstentions) ? graph.abstentions.length : 0,
+          classifier_dev_enabled: Boolean(graph.engine?.classifier_dev),
+          cdev_calls: graph.engine?.classifier_dev?.calls ?? 0,
+          cdev_classifications: graph.engine?.classifier_dev?.classifications ?? 0,
+          escalated_span_count: graph.engine?.classifier_dev?.escalated_span_count ?? 0,
+          circuit_open: graph.engine?.classifier_dev?.circuit_open ?? false
+        });
+
+        if (graph.engine?.classifier_dev) {
+          audit.emit(AUDIT_EVENTS.CLASSIFIER_DEV_CASCADE, {
             mode: config.mode,
             input_mode: payload.mode,
-            status: 200,
-            duration_ms: Date.now() - startedAt,
-            jev_calls: graph.engine?.jev?.calls ?? 0,
-            jev_failures: graph.engine?.jev?.failures ?? 0,
-            model_match: graph.engine?.jev?.model_match ?? null,
-            abstention_count: Array.isArray(graph.abstentions) ? graph.abstentions.length : 0,
-            classifier_dev_enabled: Boolean(graph.engine?.classifier_dev),
-            cdev_calls: graph.engine?.classifier_dev?.calls ?? 0,
-            cdev_classifications: graph.engine?.classifier_dev?.classifications ?? 0,
-            escalated_span_count: graph.engine?.classifier_dev?.escalated_span_count ?? 0,
-            circuit_open: graph.engine?.classifier_dev?.circuit_open ?? false
+            classifier_dev_enabled: true,
+            cdev_calls: graph.engine.classifier_dev.calls ?? 0,
+            cdev_classifications: graph.engine.classifier_dev.classifications ?? 0,
+            cdev_model: graph.engine.classifier_dev.model_reported,
+            cdev_status: graph.engine.classifier_dev.mode,
+            escalated_span_count: graph.engine.classifier_dev.escalated_span_count ?? 0,
+            circuit_open: graph.engine.classifier_dev.circuit_open ?? false,
+            taxonomy_version: graph.engine.classifier_dev.taxonomy_version,
+            policy_version: graph.engine.classifier_dev.policy_version
           });
-
-          if (graph.engine?.classifier_dev) {
-            audit.emit(AUDIT_EVENTS.CLASSIFIER_DEV_CASCADE, {
-              mode: config.mode,
-              input_mode: payload.mode,
-              classifier_dev_enabled: true,
-              cdev_calls: graph.engine.classifier_dev.calls ?? 0,
-              cdev_classifications: graph.engine.classifier_dev.classifications ?? 0,
-              cdev_model: graph.engine.classifier_dev.model_reported,
-              cdev_status: graph.engine.classifier_dev.mode,
-              escalated_span_count: graph.engine.classifier_dev.escalated_span_count ?? 0,
-              circuit_open: graph.engine.classifier_dev.circuit_open ?? false,
-              taxonomy_version: graph.engine.classifier_dev.taxonomy_version,
-              policy_version: graph.engine.classifier_dev.policy_version
-            });
-          }
-
-          sendJson(res, 200, graph);
-          if (shadowEnabled) {
-            try {
-              armAnalyzeShadow({
-                enabled: true,
-                graph,
-                capture: shadowCapture,
-                articleHint: {
-                  mode: payload.mode,
-                  fixtureId: typeof payload.fixture_id === 'string' ? payload.fixture_id : null
-                },
-                jevMode: jevAdapter.mode,
-                sink: options.shadowSink
-              });
-            } catch {
-              // Shadow scheduling must not change the response already sent.
-            }
-          }
-          if (config.jevShadowNarrow?.enabled === true) {
-            try {
-              const killSwitchAsserted = effectiveLiveFlags(config).killSwitch === true;
-              const livePermitted = narrowShadowLiveNetworkPermitted(config, { killSwitchAsserted });
-              const selected = selectNarrowProvider({
-                injected: options.narrowShadowProvider || null,
-                livePermitted,
-                createLive: () =>
-                  createNarrowLiveProvider({
-                    fetchImpl: createProviderPinnedFetch({ timeoutMs: config.jevShadowNarrow.timeoutMs }),
-                    baseUrl: config.jev.baseUrl,
-                    apiKey: config.secrets.typesafeApiKey,
-                    model: config.jev.modelRequested
-                  })
-              });
-              armNarrowShadow({
-                enabled: true,
-                graph,
-                articleHint: {
-                  mode: payload.mode,
-                  fixtureId: typeof payload.fixture_id === 'string' ? payload.fixture_id : null
-                },
-                limits: config.jevShadowNarrow,
-                provider: selected.provider,
-                providerKind: selected.kind,
-                liveNetworkPermitted: livePermitted,
-                liveNetworkBlockReason: narrowNetworkBlockReason(config, { killSwitchAsserted }),
-                rateLimiter: narrowRateLimiter,
-                costLedger: narrowCostLedger,
-                sink: options.narrowShadowSink,
-                deploymentSha: null
-              });
-            } catch {
-              // Narrow shadow scheduling must not change the response already sent.
-            }
-          }
-          return;
-        } finally {
-          if (heldLiveUrlSlot) liveUrlConcurrency.exit();
         }
+
+        sendJson(res, 200, graph);
+        if (shadowEnabled) {
+          try {
+            armAnalyzeShadow({
+              enabled: true,
+              graph,
+              capture: shadowCapture,
+              articleHint: {
+                mode: payload.mode,
+                fixtureId: typeof payload.fixture_id === 'string' ? payload.fixture_id : null
+              },
+              jevMode: jevAdapter.mode,
+              sink: options.shadowSink
+            });
+          } catch {
+            // Shadow scheduling must not change the response already sent.
+          }
+        }
+        if (config.jevShadowNarrow?.enabled === true) {
+          try {
+            const killSwitchAsserted = effectiveLiveFlags(config).killSwitch === true;
+            const livePermitted = narrowShadowLiveNetworkPermitted(config, { killSwitchAsserted });
+            const selected = selectNarrowProvider({
+              injected: options.narrowShadowProvider || null,
+              livePermitted,
+              createLive: () =>
+                createNarrowLiveProvider({
+                  fetchImpl: createProviderPinnedFetch({ timeoutMs: config.jevShadowNarrow.timeoutMs }),
+                  baseUrl: config.jev.baseUrl,
+                  apiKey: config.secrets.typesafeApiKey,
+                  model: config.jev.modelRequested
+                })
+            });
+            armNarrowShadow({
+              enabled: true,
+              graph,
+              articleHint: {
+                mode: payload.mode,
+                fixtureId: typeof payload.fixture_id === 'string' ? payload.fixture_id : null
+              },
+              limits: config.jevShadowNarrow,
+              provider: selected.provider,
+              providerKind: selected.kind,
+              liveNetworkPermitted: livePermitted,
+              liveNetworkBlockReason: narrowNetworkBlockReason(config, { killSwitchAsserted }),
+              rateLimiter: narrowRateLimiter,
+              costLedger: narrowCostLedger,
+              sink: options.narrowShadowSink,
+              deploymentSha: null
+            });
+          } catch {
+            // Narrow shadow scheduling must not change the response already sent.
+          }
+        }
+        return;
       }
 
       sendJson(res, 404, { error: 'not_found' });

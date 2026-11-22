@@ -16,16 +16,19 @@ export const COMMENT_GUARDED = Object.freeze([
 
 const BACKSLASH = String.fromCharCode(92);
 
-export function maskNonCode(src) {
+export function maskNonCode(src, { keepStrings = false } = {}) {
   const out = src.split('');
   const blank = (from, to) => {
     for (let k = from; k < to; k += 1) if (out[k] !== '\n') out[k] = ' ';
+  };
+  const blankText = (from, to) => {
+    if (!keepStrings) blank(from, to);
   };
   const interpolations = [];
   const templateText = (j) => {
     while (j < src.length) {
       if (src[j] === BACKSLASH) {
-        blank(j, j + 2);
+        blankText(j, j + 2);
         j += 2;
       } else if (src[j] === '`') {
         return j + 1;
@@ -33,7 +36,7 @@ export function maskNonCode(src) {
         interpolations.push(0);
         return j + 2;
       } else {
-        blank(j, j + 1);
+        blankText(j, j + 1);
         j += 1;
       }
     }
@@ -57,7 +60,7 @@ export function maskNonCode(src) {
     } else if (c === "'" || c === '"') {
       let j = i + 1;
       while (j < src.length && src[j] !== c && src[j] !== '\n') j += src[j] === BACKSLASH ? 2 : 1;
-      blank(i + 1, j);
+      blankText(i + 1, j);
       i = j + 1;
     } else if (c === '`') {
       i = templateText(i + 1);
@@ -169,8 +172,9 @@ export function lintFetchSlotScope(file, src) {
     }
   }
 
+  const canonicalImports = lintSafeFetchImports(src, code, report);
   const fetchCalls = [...code.matchAll(FETCH_CALL)];
-  const safeRefs = [...code.matchAll(/\bfetchArticleSafely\b/g)].filter((m) => !/^\s*import\b/.test(code.slice(code.lastIndexOf('\n', m.index) + 1)));
+  const safeRefs = [...code.matchAll(/\bfetchArticleSafely\b/g)].filter((m) => !canonicalImports.some((at) => m.index >= at.start && m.index < at.end));
   if (fetchCalls.length !== 1 || safeRefs.length !== 1) {
     const extra = fetchCalls[1] ?? safeRefs.find((m) => !fetchCalls.some((c) => m.index >= c.index && m.index < c.index + c[0].length)) ?? fetchCalls[0] ?? { index: 0 };
     report(
@@ -195,6 +199,34 @@ export function lintFetchSlotScope(file, src) {
     }
   }
   return problems;
+}
+
+const SAFE_FETCH_IMPORT = "import { fetchArticleSafely } from './safe-fetch.js';";
+const CANONICAL_SAFE_FETCH_IMPORT = /^\s*import\s*\{\s*fetchArticleSafely\s*\}\s*from\s*(['"])\.\/safe-fetch\.js\1\s*;?\s*$/;
+
+function lintSafeFetchImports(src, code, report) {
+  const withStrings = maskNonCode(src, { keepStrings: true });
+  const canonical = [];
+  const bypass = 'Aliasing, re-importing or loading safe-fetch another way gives server.js a fetch function that skips claimFetchSlot, so it fetches without spending a slot.';
+  const fix = `Fix: import it once, exactly as \`${SAFE_FETCH_IMPORT}\`, and call it only inside preparePayload().`;
+  for (const m of withStrings.matchAll(/safe-fetch/g)) {
+    const start = withStrings.lastIndexOf('\n', m.index) + 1;
+    const stop = withStrings.indexOf('\n', m.index);
+    const end = stop === -1 ? withStrings.length : stop;
+    if (canonical.length === 0 && CANONICAL_SAFE_FETCH_IMPORT.test(withStrings.slice(start, end))) {
+      canonical.push({ start, end });
+    } else {
+      const kind = canonical.length ? 'a second safe-fetch import' : 'an aliased, namespace, multi-line, dynamic or required load';
+      report(m.index, `server.js may load safe-fetch only through one static \`${SAFE_FETCH_IMPORT}\`; this is ${kind}. ${bypass} ${fix}`);
+    }
+  }
+  for (const m of code.matchAll(/\bfetchArticleSafely\s+as\b/g)) {
+    report(m.index, `\`fetchArticleSafely as ...\` renames the fetch so the single-call check cannot see it. ${bypass} ${fix}`);
+  }
+  for (const m of code.matchAll(/\bimport\s*\(|\brequire\s*\(|\bcreateRequire\b/g)) {
+    report(m.index, `server.js must not load modules at run time (\`${m[0].trim()}\`): a computed specifier can reach safe-fetch without the lint seeing it. ${bypass} ${fix}`);
+  }
+  return canonical;
 }
 
 const FETCH_CALL = /\(\s*fetchArticle\s*\|\|\s*fetchArticleSafely\s*\)\s*\(|\bfetchArticle(?:Safely)?\s*\(/g;

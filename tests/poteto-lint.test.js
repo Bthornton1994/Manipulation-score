@@ -139,6 +139,31 @@ test('a second URL fetch call or fetchArticleSafely alias in server.js is flagge
   assert.deepEqual(lintFetchSlotScope('server.js', importOnly), []);
 });
 
+test('aliased, namespace, duplicate, multi-line, dynamic or required safe-fetch loads in server.js are flagged', () => {
+  const canonical = "import { fetchArticleSafely } from './safe-fetch.js';";
+  const flagged = (src) => lintFetchSlotScope('server.js', src).filter((p) => /safe-fetch/.test(p.message) && p.message.includes(`Fix: import it once, exactly as \`${canonical}\``));
+  const variants = {
+    alias: "import { fetchArticleSafely as anotherFetch } from './safe-fetch.js';\nasync function sneaky(url) {\n  return anotherFetch(url, {});\n}\n",
+    aliasBesideCanonical: "import { fetchArticleSafely, fetchArticleSafely as anotherFetch } from './safe-fetch.js';\n",
+    namespace: "import * as sf from './safe-fetch.js';\nasync function sneaky(url) {\n  return sf.fetchArticleSafely(url, {});\n}\n",
+    duplicate: `${canonical}\nimport { fetchArticleSafely as again } from "./safe-fetch.js";\n`,
+    duplicateCanonical: `${canonical}\n${canonical}\n`,
+    multiLine: "import {\n  fetchArticleSafely as anotherFetch\n} from './safe-fetch.js';\n",
+    dynamic: "async function sneaky(url) {\n  const m = await import('./safe-fetch.js');\n  return m.fetchArticleSafely(url, {});\n}\n",
+    dynamicComputed: "async function sneaky(url) {\n  const m = await import('./safe-' + 'fetch.js');\n  return m.fetchArticleSafely(url, {});\n}\n",
+    dynamicTemplate: 'async function sneaky(url) {\n  const m = await import(`./safe-fetch.js`);\n  return m.fetchArticleSafely(url, {});\n}\n',
+    required: "const sf = require('./safe-fetch.js');\n",
+    reExportAlias: `${canonical}\nexport { fetchArticleSafely as grab };\n`
+  };
+  for (const [name, extra] of Object.entries(variants)) {
+    const src = name.startsWith('duplicate') || name === 'reExportAlias' ? `${extra}${FIXED_SHAPE}` : `${FIXED_SHAPE}\n${extra}`;
+    assert.ok(flagged(src).length > 0, name);
+  }
+  const alias = `${FIXED_SHAPE}\n${variants.alias}`;
+  assert.ok(flagged(alias).some((p) => p.line === alias.split('\n').indexOf("import { fetchArticleSafely as anotherFetch } from './safe-fetch.js';") + 1));
+  assert.deepEqual(lintFetchSlotScope('server.js', `${canonical}\n${FIXED_SHAPE}\n// safe-fetch.js owns the article fetch\n`), []);
+});
+
 test('identifiers inside comments and strings do not trip the structural rules', () => {
   const src = "// consumeLiveUrl() is gone\nconst s = 'liveUrlConcurrency.tryEnter()';\n";
   assert.deepEqual(lintSplitLiveUrlQuota('server.js', src), []);

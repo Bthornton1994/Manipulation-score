@@ -686,7 +686,7 @@ export function createServer(config = loadConfig(), options = {}) {
           input_mode: payload.mode,
           status: 200,
           duration_ms: Date.now() - startedAt,
-          jev_calls: graph.engine?.jev?.calls ?? 0,
+          jev_calls: graph.engine?.jev?.calls === null ? null : (graph.engine?.jev?.calls ?? 0),
           jev_failures: graph.engine?.jev?.failures ?? 0,
           model_match: graph.engine?.jev?.model_match ?? null,
           abstention_count: Array.isArray(graph.abstentions) ? graph.abstentions.length : 0,

@@ -1,4 +1,4 @@
-// Persists only month, call count, token estimate and warn flag: never article
+// Persists only month, call counts, token estimate and warn flag: never article
 // text, span text, URLs or credentials. Writers hold an O_EXCL lock file and
 // write through a per-write temp file renamed over the store.
 
@@ -10,7 +10,8 @@ export const DEFAULT_TYPESAFE_BUDGET_STORE_FILE = '/var/lib/media-lens/typesafe-
 export const TYPESAFE_BUDGET_STORE_VERSION = 1;
 export const BUDGET_STORE_LOCK_SUFFIX = '.lock';
 
-const ALLOWED_KEYS = new Set(['version', 'month', 'calls', 'estimatedTokens', 'warnEmitted']);
+const ALLOWED_KEYS = new Set(['version', 'month', 'calls', 'estimatedTokens', 'warnEmitted', 'inFlightCalls']);
+const CALENDAR_MONTH = /^(19[7-9]\d|[2-9]\d{3})-(0[1-9]|1[0-2])$/;
 
 function defaultIo() {
   return {
@@ -82,17 +83,21 @@ export function sanitizeBudgetStoreRecord(raw) {
     if (!ALLOWED_KEYS.has(key)) return null;
   }
   if (raw.version !== TYPESAFE_BUDGET_STORE_VERSION) return null;
-  if (typeof raw.month !== 'string' || !/^\d{4}-\d{2}$/.test(raw.month)) return null;
-  if (!Number.isInteger(raw.calls) || raw.calls < 0) return null;
-  if (!Number.isInteger(raw.estimatedTokens) || raw.estimatedTokens < 0) return null;
+  if (typeof raw.month !== 'string' || !CALENDAR_MONTH.test(raw.month)) return null;
+  if (!Number.isSafeInteger(raw.calls) || raw.calls < 0) return null;
+  if (!Number.isSafeInteger(raw.estimatedTokens) || raw.estimatedTokens < 0) return null;
   if (typeof raw.warnEmitted !== 'boolean') return null;
-  return {
+  const inFlightCalls = raw.inFlightCalls === undefined ? 0 : raw.inFlightCalls;
+  if (!Number.isSafeInteger(inFlightCalls) || inFlightCalls < 0 || inFlightCalls > raw.calls) return null;
+  const record = {
     version: TYPESAFE_BUDGET_STORE_VERSION,
     month: raw.month,
     calls: raw.calls,
     estimatedTokens: raw.estimatedTokens,
     warnEmitted: raw.warnEmitted
   };
+  if (inFlightCalls > 0) record.inFlightCalls = inFlightCalls;
+  return record;
 }
 
 export function readBudgetStore(storePath, io = {}) {

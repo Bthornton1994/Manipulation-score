@@ -6,7 +6,7 @@
 
 import { fuse } from './fusion.js';
 import { assembleGraph } from './graph.js';
-import { loadQuestionSet } from './adapters/jev.js';
+import { JEV_MAX_RETRY_ATTEMPTS, loadQuestionSet } from './adapters/jev.js';
 import { loadClassifierDevTaxonomy } from './classifier-dev/taxonomy.js';
 import { applyCascadeDispositions, cascadeEngineMeta, runSelectiveCascade } from './classifier-dev/cascade.js';
 import { LIVE_URL_OVERSIZED_MESSAGE } from './config.js';
@@ -25,13 +25,17 @@ const BUDGET_REFUSAL_MESSAGES = Object.freeze({
   would_exceed: 'This analysis would exceed the configured TypeSafe ESTIMATED monthly budget, so no live Jev analysis was performed.'
 });
 
-function reserveLiveBudget(typesafeBudget, callCount) {
+// Every HTTP attempt may be billed, so the reservation covers each span's
+// retries where they fit under the stop, and the adapter is held to it.
+function reserveLiveBudget(typesafeBudget, spanCount) {
   if (typeof typesafeBudget.reserveCalls !== 'function' || typeof typesafeBudget.settleReservation !== 'function') {
     return { admitted: false, reason: 'store_unavailable' };
   }
   try {
-    const admission = typesafeBudget.reserveCalls(callCount);
-    if (admission?.admitted === true && admission.reservation) return admission;
+    const admission = typesafeBudget.reserveCalls(spanCount, { maxCalls: spanCount * JEV_MAX_RETRY_ATTEMPTS });
+    if (admission?.admitted === true && admission.reservation && Number.isSafeInteger(admission.reservedCalls) && admission.reservedCalls >= spanCount) {
+      return admission;
+    }
     return { admitted: false, reason: Object.hasOwn(BUDGET_REFUSAL_MESSAGES, admission?.reason) ? admission.reason : 'store_unavailable' };
   } catch {
     return { admitted: false, reason: 'store_unavailable' };
@@ -84,10 +88,11 @@ async function buildAbstentionOnlyGraph({
   config,
   userAssertedPublic = true,
   consentAt = null,
-  // When a live analysis times out after Jev has already billed calls,
-  // preserve that count so TypeSafe ESTIMATED budget accounting cannot
-  // undercount real provider spend.
-  liveJevCalls = 0
+  // A live analysis that timed out keeps the calls Jev reported. When Jev
+  // never reported, whether spans were sent is unknown: the budget is still
+  // charged the full reservation, but the graph does not claim it happened.
+  liveJevCalls = 0,
+  liveJevCallsUnknown = false
 }) {
   const startedAt = new Date().toISOString();
   const fusionResult = {
@@ -103,6 +108,7 @@ async function buildAbstentionOnlyGraph({
   // called for this analysis (schema/validate.js forbids it being null).
   const questionSetHash = await resolveQuestionSetHash();
   const billedCalls = Number.isInteger(liveJevCalls) && liveJevCalls > 0 ? liveJevCalls : 0;
+  const live = liveJevCallsUnknown || billedCalls > 0;
 
   return assembleGraph({
     prepared: { ...prepared, spans: [] },
@@ -110,13 +116,13 @@ async function buildAbstentionOnlyGraph({
     engineMeta: {
       preparation: enginePreparation(prepared),
       jev: {
-        mode: billedCalls > 0 ? 'live' : 'disabled',
+        mode: live ? 'live' : 'disabled',
         model_requested: 'jev-1.13.0',
         model_reported: null,
         model_match: null,
         question_set: 'influence-questions.v1',
         question_set_sha256: questionSetHash,
-        calls: billedCalls,
+        calls: liveJevCallsUnknown ? null : billedCalls,
         failures: 0,
         elapsed_ms: 0
       },
@@ -126,13 +132,13 @@ async function buildAbstentionOnlyGraph({
     },
     privacyMeta: {
       externalProcessing:
-        billedCalls > 0
+        live
           ? [
               {
                 recipient: 'typesafe.ai (Jev)',
                 data_sent:
                   'Prepared public span text (capped length) and immediate surrounding context. No full article is persisted.',
-                occurred: true
+                occurred: liveJevCallsUnknown ? 'unknown' : true
               }
             ]
           : []
@@ -263,6 +269,7 @@ export async function analyze({
   // after the caller has already been served an abstention graph.
   const pipelineAbortController = new AbortController();
   let liveJevCalls = 0;
+  let liveJevAttempts = 0;
   let jevReported = false;
 
   function pipelineTimedOut() {
@@ -274,10 +281,11 @@ export async function analyze({
     const jevResult = await jevAdapter.analyzeSpans(
       spansForJev,
       { kind: prepared.artifact.kind, title: prepared.artifact.title },
-      { signal }
+      { signal, maxAttempts: reservation ? reservation.reservedCalls : undefined }
     );
     if (jevAdapter.mode === 'live' && Number.isSafeInteger(jevResult?.calls) && jevResult.calls >= 0) {
       liveJevCalls = jevResult.calls;
+      liveJevAttempts = Number.isSafeInteger(jevResult.attempts) && jevResult.attempts >= 0 ? jevResult.attempts : jevResult.calls;
       jevReported = true;
     }
     if (pipelineTimedOut()) return TIMED_OUT;
@@ -423,9 +431,10 @@ export async function analyze({
 
   const billedCalls = () => {
     if (jevAdapter.mode !== 'live') return 0;
-    if (jevReported || !reservation) return liveJevCalls;
+    if (jevReported || !reservation) return Math.max(liveJevCalls, liveJevAttempts);
     return reservation.reservedCalls;
   };
+  const callsUnknown = () => jevAdapter.mode === 'live' && !jevReported;
 
   try {
     const pipelinePromise = runPipeline();
@@ -448,7 +457,8 @@ export async function analyze({
         config,
         userAssertedPublic,
         consentAt,
-        liveJevCalls: billedCalls()
+        liveJevCalls,
+        liveJevCallsUnknown: callsUnknown()
       });
     }
     return result;

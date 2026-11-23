@@ -247,6 +247,41 @@ test('no-split-typesafe-budget resists empty-guard, dead-condition, comment, tem
   }
 });
 
+// Wraps the block that opens at `head` in `if (false) { ... }`, keeping the
+// head itself intact, so only the parent-block check can catch it.
+function wrapInDeadBlock(head) {
+  const src = realAnalyze();
+  const start = src.indexOf(head);
+  assert.ok(start >= 0, `analyze.js no longer contains the mutation anchor: ${head}`);
+  let depth = 0;
+  let end = -1;
+  for (let k = src.indexOf('{', start); k < src.length; k += 1) {
+    if (src[k] === '{') depth += 1;
+    else if (src[k] === '}' && --depth === 0) {
+      end = k;
+      break;
+    }
+  }
+  assert.ok(end > start, `no closing brace for ${head}`);
+  return `${src.slice(0, start)}if (false) {\n${src.slice(start, end + 1)}\n}${src.slice(end + 1)}`;
+}
+
+test('no-split-typesafe-budget resists analyzeSpans aliasing and conditions nested above the reserve or settle', () => {
+  const bypasses = {
+    aliasedAnalyzeSpans: `${realAnalyze()}\nconst send = jevAdapter.analyzeSpans;\n`,
+    destructuredAnalyzeSpans: `${realAnalyze()}\nconst { analyzeSpans } = jevAdapter;\n`,
+    computedAnalyzeSpans: `${realAnalyze()}\njevAdapter['analyzeSpans'](spansForJev, prepared);\n`,
+    otherReceiverAnalyzeSpans: `${realAnalyze()}\nconst adapter = jevAdapter;\nadapter.analyzeSpans(spansForJev, prepared);\n`,
+    nestedSettle: wrapInDeadBlock('if (reservation) {'),
+    nestedReserve: wrapInDeadBlock("if (jevAdapter.mode === 'live' && typesafeBudget) {")
+  };
+  for (const [name, src] of Object.entries(bypasses)) {
+    const problems = budgetProblems(src);
+    assert.ok(problems.length > 0, `${name} was not flagged`);
+    assert.ok(problems.every((p) => p.rule === 'no-split-typesafe-budget'), name);
+  }
+});
+
 test('budget API names inside comments and plain strings do not trip no-split-typesafe-budget in server.js', () => {
   const src = "// recordCalls() and wouldExceed() are gone\nconst s = 'typesafeBudget.reserveCalls(2)';\n";
   assert.deepEqual(lintSplitTypesafeBudget(SERVER, src), []);

@@ -11,9 +11,13 @@
  *
  * Proves, for these bounds, on every reachable state:
  *   B1 calls billed against a month never exceed stopCalls;
- *   B2 the durable record for a month is never below what was billed in it;
- *   B3 a durable month counter only decreases by a same-month settle refund
- *      of at most (reserved - actual), so no worker wipes a peer;
+ *   B2 the durable record for a month is never below what was billed in it,
+ *      where calls are billed to the month they ran in (a reservation made in
+ *      September and settled in October bills October) and a September store
+ *      record counts its open reservations (inFlightCalls) toward October;
+ *   B3 a durable month counter only decreases by a settle refund of at most
+ *      (reserved - actual) in the month the settle ran in, so no worker wipes
+ *      a peer;
  *   B4 a worker that saw a store fault admits nothing afterwards;
  *   B5 a second settle throws TypeError and changes nothing; no counter is
  *      negative.
@@ -44,6 +48,8 @@ export const BUGS = Object.freeze({
   month_roll_peer_wipe: 'PR #188: a worker rolling into the new month writes its empty record over a peer'
 });
 
+// fs.durable() is per-month simulation history: the last calls value written
+// for each month. The single store file only ever holds the active month.
 function createModelFs() {
   const files = new Map();
   const faults = { read: false, write: false };
@@ -94,6 +100,17 @@ function createModelFs() {
     io,
     faults,
     durable: () => Object.fromEntries(durable),
+    // B2 view: a store still on September carries its open reservations into
+    // October (typesafe-budget monthBase), so they count as October's floor.
+    effectiveDurable() {
+      const out = Object.fromEntries(durable);
+      const raw = files.get(STORE);
+      if (raw) {
+        const rec = JSON.parse(raw);
+        if (rec.month === '2026-09') out['2026-10'] = Math.max(out['2026-10'] || 0, rec.inFlightCalls || 0);
+      }
+      return out;
+    },
     takeFired() {
       const w = firedFor;
       firedFor = null;
@@ -292,7 +309,7 @@ function newWorld(system) {
       return list;
     },
     apply(action) {
-      const before = { durable: fs.durable(), store: fs.signature() };
+      const before = { durable: fs.durable(), effective: fs.effectiveDurable(), store: fs.signature() };
       const w = workers[action.i];
       const step = { action, outcome: null, worker: w?.name, refundLimit: 0, admittedWhileTainted: false, doubleSettle: null, crossMonth: false };
       if (w) fs.io.actor = w.name;
@@ -321,10 +338,13 @@ function newWorld(system) {
         }
       } else if (action.type === 'complete' || action.type === 'late' || action.type === 'hang') {
         const actual = action.type === 'hang' ? SPANS : action.actual;
-        billed[w.month] = (billed[w.month] || 0) + actual;
-        step.crossMonth = monthOf(w.clock.ms) !== w.month;
-        step.refundLimit = step.crossMonth ? 0 : SPANS - actual;
-        step.settleMonth = w.month;
+        // Calls are billed to the month they ran in: the worker's clock at
+        // completion, not the month the reservation was made in.
+        const execMonth = monthOf(w.clock.ms);
+        billed[execMonth] = (billed[execMonth] || 0) + actual;
+        step.crossMonth = execMonth !== w.month;
+        step.refundLimit = SPANS - actual;
+        step.settleMonth = execMonth;
         w.driver.finish(w.token, { kind: action.type, actual });
         w.phase = 'DONE';
         w.settled = true;
@@ -347,7 +367,7 @@ function newWorld(system) {
       if (fired) workers.find((x) => x.name === fired).tainted = true;
       if (w) w.history.push(`${action.type}:${step.outcome}`);
       step.before = before;
-      step.after = { durable: fs.durable(), store: fs.signature() };
+      step.after = { durable: fs.durable(), effective: fs.effectiveDurable(), store: fs.signature() };
       step.billed = { ...billed };
       return step;
     },
@@ -371,7 +391,7 @@ export function checkStep(system, step) {
     if (calls > STOP_CALLS) {
       found.push({ invariant: 'B1_BILLED_WITHIN_STOP', bug: system.baseline ? 'concurrent_overshoot' : null, detail: `${calls} calls billed in ${month}, stop ${STOP_CALLS}` });
     }
-    const durable = after.durable[month] || 0;
+    const durable = after.effective[month] || 0;
     if (durable < calls) {
       const timeout = action.type === 'late' || action.type === 'hang';
       found.push({

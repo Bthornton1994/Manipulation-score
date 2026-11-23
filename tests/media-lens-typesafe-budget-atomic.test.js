@@ -13,7 +13,10 @@ import { analyze } from '../media-lens/worker/analyze.js';
 import { prepareFromPastedText } from '../media-lens/worker/prepare.js';
 import { createNewsjackAdapter } from '../media-lens/worker/adapters/newsjack.js';
 import { createTypesafeBudget } from '../media-lens/worker/typesafe-budget.js';
+import { sanitizeBudgetStoreRecord } from '../media-lens/worker/typesafe-budget-store.js';
 import { TRAFILATURA_VERSION } from '../media-lens/worker/trafilatura-extract.js';
+import { validate } from '../media-lens/schema/validate.js';
+import { createJevAdapter, JEV_MAX_RETRY_ATTEMPTS } from '../media-lens/worker/adapters/jev.js';
 
 const BUDGET_MODULE_URL = pathToFileURL(join(process.cwd(), 'media-lens/worker/typesafe-budget.js')).href;
 const detectEnglish = async () => ({ status: 'ok', detected_language: 'en' });
@@ -119,6 +122,8 @@ function liveWorker({ providerPort, storePath, stopUsd }) {
 }
 
 const ANALYZE_BODY = { user_asserted_public: true, mode: 'url', url: 'https://en.wikipedia.org/wiki/Maintenance_report' };
+const BUDGET_REFUSAL =
+  /^(This analysis would exceed the configured TypeSafe ESTIMATED monthly budget|TypeSafe ESTIMATED monthly spend reached the configured stop threshold)/;
 
 test('#139/#150: two workers sharing one store and analyzing concurrently near the stop never bill past it', async () => {
   const calibration = jevProvider();
@@ -148,9 +153,9 @@ test('#139/#150: two workers sharing one store and analyzing concurrently near t
     assert.ok(provider.state.calls <= stopCalls, `billed ${provider.state.calls} provider calls past the ${stopCalls}-call stop`);
     assert.ok((await readStore(storePath)).calls <= stopCalls);
     assert.equal((await readStore(storePath)).calls, provider.state.calls, 'durable spend equals billed calls after settlement');
-    const refused = results.filter((r) =>
-      r.body.abstentions.some((a) => a.message.startsWith('This analysis would exceed the configured TypeSafe ESTIMATED monthly budget'))
-    );
+    // The first reservation also covers retries where they fit, so the peer
+    // sees either "would exceed" or "stopped"; both refuse before any call.
+    const refused = results.filter((r) => r.body.abstentions.some((a) => BUDGET_REFUSAL.test(a.message)));
     assert.equal(refused.length, 1, 'exactly one of the overlapping analyses is refused at reservation');
   } finally {
     w1.close();
@@ -340,10 +345,10 @@ test('#139/#153/#182: a timeout whose adapter reports 150ms after abort bills th
     userAssertedPublic: true,
     consentAt: '2026-09-21T00:00:00.000Z'
   });
+  assert.equal(budget.getSnapshot().calls, 1);
+  assert.equal(graph.engine.jev.calls, 1);
   assert.ok(seen.reserved > 1, 'the reservation covers every span sent to Jev');
   assert.deepEqual(seen.settled, [1]);
-  assert.equal(graph.engine.jev.calls, 1);
-  assert.equal(budget.getSnapshot().calls, 1);
 });
 
 test('#139/#153/#182: an adapter that never reports after a timeout keeps the full reservation charged', async () => {
@@ -359,12 +364,23 @@ test('#139/#153/#182: an adapter that never reports after a timeout keeps the fu
     userAssertedPublic: true,
     consentAt: '2026-09-21T00:00:00.000Z'
   });
-  assert.ok(seen.reserved > 0);
-  assert.deepEqual(seen.settled, [seen.reserved]);
-  assert.equal(graph.engine.jev.calls, seen.reserved);
+  // The real counter first: the spies below only confirm how it got there.
+  assert.ok(budget.getSnapshot().calls > 0);
   assert.equal(budget.getSnapshot().calls, seen.reserved);
+  assert.deepEqual(seen.settled, [seen.reserved]);
   assert.equal(settlements.length, 1);
   assert.equal(settlements[0].calls, seen.reserved);
+  // Whether spans left the worker is unknown, and the graph says so.
+  assert.equal(graph.engine.jev.mode, 'live');
+  assert.equal(graph.engine.jev.calls, null);
+  assert.deepEqual(graph.privacy.external_processing, [
+    {
+      recipient: 'typesafe.ai (Jev)',
+      data_sent: 'Prepared public span text (capped length) and immediate surrounding context. No full article is persisted.',
+      occurred: 'unknown'
+    }
+  ]);
+  assert.deepEqual(validate(graph), { valid: true, errors: [] });
 });
 
 test('an adapter that throws before reporting keeps the full reservation charged', async () => {
@@ -386,8 +402,9 @@ test('an adapter that throws before reporting keeps the full reservation charged
     }),
     /adapter crashed/
   );
-  assert.deepEqual(seen.settled, [seen.reserved]);
+  assert.ok(budget.getSnapshot().calls > 0);
   assert.equal(budget.getSnapshot().calls, seen.reserved);
+  assert.deepEqual(seen.settled, [seen.reserved]);
 });
 
 test('settleReservation rejects a second settle and a forged token, and never drives the counter negative', async () => {
@@ -416,24 +433,149 @@ test('settleReservation rejects a second settle and a forged token, and never dr
   assert.ok(budget.getSnapshot().calls >= 0);
 });
 
-test('a reservation settled after the month rolls never refunds into the new month and charges overage to it', async () => {
+test('a reservation settled after the month rolls refunds only its own carried reservation and bills its calls to the new month', async () => {
   const storePath = await tempStore('ml-atomic-xmonth-');
   let clock = SEPT;
   const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 1000, stopUsd: 2000, storePath, now: () => clock });
   const under = budget.reserveCalls(10);
   const over = budget.reserveCalls(10);
-  assert.equal((await readStore(storePath)).calls, 20);
+  assert.deepEqual(await readStore(storePath), { version: 1, month: '2026-09', calls: 20, estimatedTokens: 30000, warnEmitted: false, inFlightCalls: 20 });
 
   clock = OCT;
   budget.recordCalls(7);
+  assert.equal((await readStore(storePath)).calls, 27, 'October starts with the 20 calls still in flight plus its own 7');
   budget.settleReservation(under.reservation, 4);
-  assert.deepEqual(
-    { month: (await readStore(storePath)).month, calls: (await readStore(storePath)).calls },
-    { month: '2026-10', calls: 7 },
-    'an under-run from September never lowers October'
-  );
+  const afterUnder = await readStore(storePath);
+  assert.deepEqual({ month: afterUnder.month, calls: afterUnder.calls, inFlightCalls: afterUnder.inFlightCalls }, { month: '2026-10', calls: 21, inFlightCalls: 10 });
+  assert.ok(afterUnder.calls >= 7 + 4, 'an under-run never lowers October below its own spend plus the calls that ran');
   budget.settleReservation(over.reservation, 13);
-  assert.equal((await readStore(storePath)).calls, 10, 'September overage is charged to the active month');
+  const afterOver = await readStore(storePath);
+  assert.equal(afterOver.calls, 7 + 4 + 13, 'every September-reserved call that ran is billed to October');
+  assert.equal(Object.hasOwn(afterOver, 'inFlightCalls'), false);
+});
+
+test('open reservations carry across the month boundary so a peer cannot spend them twice', async () => {
+  const storePath = await tempStore('ml-atomic-carry-');
+  let clock = SEPT;
+  const opts = { estimatedUsdPerCall: 1, warnUsd: 1000, stopUsd: 4, storePath, now: () => clock };
+  const w1 = createTypesafeBudget(opts);
+  const w2 = createTypesafeBudget(opts);
+  const held = w1.reserveCalls(3);
+  assert.equal(held.admitted, true);
+  assert.equal(held.month, '2026-09');
+
+  clock = OCT;
+  const refused = w2.reserveCalls(3);
+  assert.equal(refused.admitted, false);
+  assert.equal(refused.reason, 'would_exceed');
+
+  w1.settleReservation(held.reservation, 1);
+  const record = await readStore(storePath);
+  assert.equal(record.month, '2026-10');
+  assert.equal(record.calls, 1);
+  assert.equal(Object.hasOwn(record, 'inFlightCalls'), false, 'the five-key schema is back once nothing is in flight');
+  const admitted = w2.reserveCalls(3);
+  assert.equal(admitted.admitted, true);
+  assert.equal((await readStore(storePath)).calls, 4);
+});
+
+test('a store whose month is not a real calendar month is refused, latches unavailable and is never overwritten', async () => {
+  for (const month of ['2026-00', '2026-13', '2026-99', '0000-01']) {
+    const raw = { version: 1, month, calls: 0, estimatedTokens: 0, warnEmitted: false };
+    assert.equal(sanitizeBudgetStoreRecord(raw), null, month);
+    const storePath = await tempStore('ml-atomic-month-');
+    const text = `${JSON.stringify(raw)}\n`;
+    await writeFile(storePath, text, 'utf8');
+    const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 1000, stopUsd: 2000, storePath, now: () => SEPT });
+    assert.equal(budget.isStoreUnavailable(), true, month);
+    assert.deepEqual(budget.reserveCalls(1), { admitted: false, reason: 'store_unavailable' }, month);
+    assert.equal(budget.isStoreUnavailable(), true, `${month} stays latched`);
+    assert.equal(await readFile(storePath, 'utf8'), text, `${month} store left untouched`);
+  }
+});
+
+test('a real live Jev adapter retrying HTTP 500s near the stop never sends more requests than the stop allows', async () => {
+  const prepared = await multiSpanPrepared();
+  const provider = { requests: 0, failing: false };
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      provider.requests += 1;
+      if (provider.failing) {
+        res.writeHead(500, { 'content-type': 'application/json', 'retry-after-ms': '0' });
+        res.end(JSON.stringify({ error: 'upstream' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          model: 'jev-1.13.0',
+          answers: {
+            influence_signal: { type: 'choice', choice: 'none', probabilities: { none: 1 }, confidence: 0.9 },
+            is_quoted_or_attributed: { type: 'noul', noul: 0.05 }
+          }
+        })
+      );
+    });
+  });
+  await listen(server);
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const run = (stopUsd) => {
+    const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 100000, stopUsd });
+    const jevAdapter = createJevAdapter({ mode: 'live', baseUrl, apiKey: 'test-key', concurrency: 4 });
+    return analyze({
+      prepared,
+      config: timeoutConfig(10000),
+      jevAdapter,
+      newsjackAdapter: createNewsjackAdapter({ mode: 'disabled' }),
+      typesafeBudget: budget,
+      userAssertedPublic: true,
+      consentAt: '2026-09-21T00:00:00.000Z'
+    }).then(() => budget);
+  };
+  try {
+    await run(100000);
+    const spans = provider.requests;
+    assert.ok(spans > 1, 'calibration must reach the provider once per span');
+
+    provider.requests = 0;
+    provider.failing = true;
+    const stop = spans + 1;
+    const budget = await run(stop);
+    assert.ok(provider.requests <= stop, `${provider.requests} HTTP requests past the ${stop}-call stop`);
+    assert.ok(provider.requests < spans * JEV_MAX_RETRY_ATTEMPTS, 'the cap, not the retry limit, stopped the retries');
+    assert.equal(budget.getSnapshot().calls, provider.requests, 'every HTTP attempt is billed');
+  } finally {
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('two workers sharing one store and posting pasted text concurrently near the stop never bill past it', async () => {
+  const storePath = await tempStore('ml-atomic-pasted-');
+  const provider = jevProvider({ holdMs: 30 });
+  await listen(provider.server);
+  const port = provider.server.address().port;
+  const stopCalls = 2;
+  const w1 = await listen(liveWorker({ providerPort: port, storePath, stopUsd: stopCalls }));
+  const w2 = await listen(liveWorker({ providerPort: port, storePath, stopUsd: stopCalls }));
+  const body = { user_asserted_public: true, mode: 'pasted_text', text: PARAGRAPHS.join('\n\n') };
+  try {
+    const results = await Promise.all([requestJson(w1, body), requestJson(w2, body)]);
+    // Live pasted text stays gated off until its own review, so neither
+    // request may reach Jev or the budget.
+    for (const r of results) {
+      assert.equal(r.status, 400);
+      assert.equal(r.body.error, 'live_pasted_text_disabled');
+    }
+    assert.equal(provider.state.calls, 0);
+    assert.ok(provider.state.calls <= stopCalls);
+    await assert.rejects(readFile(storePath, 'utf8'), { code: 'ENOENT' }, 'nothing was reserved or settled');
+  } finally {
+    w1.close();
+    w2.close();
+    provider.server.close();
+  }
 });
 
 test('a store dated after the clock fails closed and is never overwritten', async () => {

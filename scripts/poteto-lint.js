@@ -250,7 +250,7 @@ const BUDGET_RULE = 'no-split-typesafe-budget';
 const BUDGET_FIX =
   'Fix: spend only through `typesafeBudget.reserveCalls(spansForJev.length)` before `jevAdapter.analyzeSpans(...)`, return the abstention graph when it is not admitted, and call `typesafeBudget.settleReservation(reservation.reservation, billedCalls())` once in the `finally` of the try that runs the pipeline.';
 const SPLIT_BUDGET = /\b(wouldExceed|recordCalls|isStopped)\b/g;
-const SPLIT_BUDGET_KEY = /\[\s*(['"`])(wouldExceed|recordCalls|isStopped|reserveCalls|settleReservation)\1\s*\]/g;
+const SPLIT_BUDGET_KEY = /\[\s*(['"`])(wouldExceed|recordCalls|isStopped|reserveCalls|settleReservation|analyzeSpans)\1\s*\]/g;
 const escapeRe = (text) => text.replace(/[$]/g, '\\$');
 
 function functionAt(code, declIndex, name) {
@@ -307,6 +307,12 @@ export function lintSplitTypesafeBudget(file, src, { isAnalyze = file === ANALYZ
 
   directMethodRefsOnly(code, 'reserveCalls', report);
   directMethodRefsOnly(code, 'settleReservation', report);
+  directMethodRefsOnly(code, 'analyzeSpans', report);
+  for (const m of code.matchAll(/\.\s*analyzeSpans\s*\(/g)) {
+    if (!/\bjevAdapter\s*$/.test(code.slice(Math.max(0, m.index - 40), m.index))) {
+      report(m.index, 'The provider call must be written `jevAdapter.analyzeSpans(...)`; any other receiver hides it from the reserve/settle check.');
+    }
+  }
   const reserves = [...code.matchAll(/\.\s*reserveCalls\s*\(/g)];
   const settles = [...code.matchAll(/\.\s*settleReservation\s*\(/g)];
   const jevCalls = [...code.matchAll(/\bjevAdapter\s*\.\s*analyzeSpans\s*\(/g)];
@@ -340,8 +346,11 @@ export function lintSplitTypesafeBudget(file, src, { isAnalyze = file === ANALYZ
   if (!guard.test(code.slice(code.indexOf(';', siteAt) + 1))) {
     report(siteAt, `The admission must be followed directly by \`if (!${site[1]}.admitted) { return ... }\`; an empty or missing guard runs Jev without a reservation.`);
   }
+  // Walk one block up: a matching head nested in another condition (for
+  // example inside `if (false) {`) would still skip the reservation.
   const siteBlock = enclosingBlock(code, siteAt);
-  if (siteBlock !== analyzeFn.open && !/^\s*if\s*\(\s*jevAdapter\s*\.\s*mode\s*===\s*(['"])live\1\s*&&\s*typesafeBudget\s*\)\s*\{$/.test(blockHead(withStrings, siteBlock))) {
+  const liveHead = /^\s*if\s*\(\s*jevAdapter\s*\.\s*mode\s*===\s*(['"])live\1\s*&&\s*typesafeBudget\s*\)\s*\{$/;
+  if (siteBlock !== analyzeFn.open && !(liveHead.test(blockHead(withStrings, siteBlock)) && enclosingBlock(code, siteBlock) === analyzeFn.open)) {
     report(siteAt, "The reservation must sit directly in analyze() or in `if (jevAdapter.mode === 'live' && typesafeBudget) {`; any other condition can skip it.");
   }
   const jevAt = jevCalls[0].index;
@@ -377,7 +386,7 @@ export function lintSplitTypesafeBudget(file, src, { isAnalyze = file === ANALYZ
   }
   if (/\b(return|throw)\b/.test(code.slice(fin.open, settleAt))) report(settleAt, 'A return or throw in the finally ahead of settleReservation skips the settle.');
   const settleBlock = enclosingBlock(code, settleAt);
-  if (settleBlock !== fin.open && !/^\s*if\s*\(\s*reservation\s*\)\s*\{$/.test(blockHead(code, settleBlock))) {
+  if (settleBlock !== fin.open && !(/^\s*if\s*\(\s*reservation\s*\)\s*\{$/.test(blockHead(code, settleBlock)) && enclosingBlock(code, settleBlock) === fin.open)) {
     report(settleAt, 'settleReservation must sit directly in the finally or in `if (reservation) {`; any other condition can skip it.');
   }
   return problems;

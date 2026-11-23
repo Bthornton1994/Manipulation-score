@@ -1,5 +1,6 @@
 import { pathToFileURL } from 'node:url';
 import { BUGS, LIMITS, MAX_DEPTH, REQUESTS, explore, systems } from './live-url-admission.model.js';
+import * as budgetModel from './typesafe-budget.model.js';
 
 const REQUIRED_BASELINE_BUGS = Object.freeze({
   'baseline-1830401': ['host_burn', 'concurrency_burn', 'slot_held_through_analyze'],
@@ -24,7 +25,7 @@ export async function loadController() {
   return mod.createLiveUrlAdmissionController;
 }
 
-export async function runModels({ log = console.log } = {}) {
+export async function runLiveUrlModel({ log = console.log } = {}) {
   const createLiveUrlAdmissionController = await loadController();
   const all = systems({ createLiveUrlAdmissionController });
   const failures = [];
@@ -61,6 +62,72 @@ export async function runModels({ log = console.log } = {}) {
   return failures;
 }
 
+const REQUIRED_BUDGET_BASELINE_BUGS = Object.freeze({
+  'baseline-1830401': ['concurrent_overshoot', 'timeout_billing_loss', 'month_roll_peer_wipe']
+});
+
+const REQUIRED_BUDGET_COVERAGE = Object.freeze([
+  'admitted',
+  'would_exceed',
+  'budget_stopped',
+  'store_unavailable',
+  'complete_full',
+  'complete_partial',
+  'complete_partial_cross_month',
+  'late',
+  'hang',
+  'hang_cross_month',
+  'double_settle_rejected',
+  'roll',
+  'fail_read',
+  'fail_write'
+]);
+
+export async function loadTypesafeBudget() {
+  const mod = await import('../worker/typesafe-budget.js');
+  return mod.createTypesafeBudget;
+}
+
+export async function runBudgetModel({ log = console.log } = {}) {
+  const createTypesafeBudget = await loadTypesafeBudget();
+  const all = budgetModel.systems({ createTypesafeBudget });
+  const failures = [];
+  log(
+    `\ntypesafe-budget model: workers=${budgetModel.WORKERS.join(',')} spans=${budgetModel.SPANS} stopCalls=${budgetModel.STOP_CALLS} analyses/worker=${budgetModel.ANALYSES_PER_WORKER} depth<=${budgetModel.MAX_DEPTH}`
+  );
+  for (const [name, required] of Object.entries(REQUIRED_BUDGET_BASELINE_BUGS)) {
+    const result = budgetModel.explore(all[name]);
+    log(`\n[baseline-replay] ${name}: ${all[name].describe}`);
+    log(`  states=${result.states} transitions=${result.transitions} violations=${result.violations.length}`);
+    for (const v of result.violations) {
+      log(`  COUNTEREXAMPLE ${v.invariant}${v.bug ? ` <- ${budgetModel.BUGS[v.bug]}` : ''}`);
+      log(`    trace: ${v.trace.join(' -> ')}`);
+      log(`    ${v.detail}`);
+    }
+    for (const bug of required) {
+      if (!result.violations.some((v) => v.bug === bug)) failures.push(`${name}: budget model did not reproduce ${budgetModel.BUGS[bug]}; the model is vacuous for this bug`);
+    }
+  }
+  if (!all.real) {
+    failures.push('media-lens/worker/typesafe-budget.js does not export createTypesafeBudget; nothing to verify');
+    return failures;
+  }
+  const result = budgetModel.explore(all.real);
+  log(`\n[verify] typesafe-budget: ${all.real.describe}`);
+  log(`  states=${result.states} transitions=${result.transitions} violations=${result.violations.length} coverage=${result.coverage.join(',')}`);
+  for (const v of result.violations) {
+    failures.push(`typesafe budget violates ${v.invariant}: ${v.detail}; trace: ${v.trace.join(' -> ')}`);
+  }
+  for (const c of REQUIRED_BUDGET_COVERAGE) {
+    if (!result.coverage.includes(c)) failures.push(`typesafe budget exploration never reached "${c}"; widen the bounds so the pass is not vacuous`);
+  }
+  return failures;
+}
+
+export async function runModels({ log = console.log } = {}) {
+  return [...(await runLiveUrlModel({ log })), ...(await runBudgetModel({ log }))];
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const failures = await runModels();
   if (failures.length > 0) {
@@ -68,6 +135,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     for (const f of failures) console.error(`  - ${f}`);
     process.exit(1);
   }
-  console.log('\nverify:models PASS: baseline bugs reproduced, controller holds I1-I5 on every reachable state of this bounded model');
-  console.log('scope: controller only; server ordering is enforced by runWithFetchSlot, the preparePayload slot guard, poteto-lint and the loopback HTTP tests');
+  console.log('\nverify:models PASS: baseline bugs reproduced; controller holds I1-I5 and typesafe budget holds B1-B5 on every reachable state of these bounded models');
+  console.log('scope: controller and budget only; server ordering is enforced by runWithFetchSlot, the preparePayload slot guard, poteto-lint and the loopback HTTP tests; analyze reserve/settle ordering by poteto-lint no-split-typesafe-budget and the analyze tests');
 }

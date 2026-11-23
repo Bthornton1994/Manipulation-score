@@ -7,6 +7,11 @@ export const COMMENT_GUARDED = Object.freeze([
   SERVER,
   'media-lens/worker/rate-limit.js',
   'media-lens/worker/config.js',
+  'media-lens/worker/analyze.js',
+  'media-lens/worker/typesafe-budget.js',
+  'media-lens/worker/typesafe-budget-store.js',
+  'media-lens/formal/typesafe-budget.model.js',
+  'tests/media-lens-typesafe-budget-atomic.test.js',
   'tests/media-lens-live-url-admission.test.js',
   'tests/poteto-lint.test.js',
   'media-lens/formal/live-url-admission.model.js',
@@ -240,6 +245,144 @@ function enclosingBlock(code, index) {
   return open[open.length - 1] ?? -1;
 }
 
+export const ANALYZE = 'media-lens/worker/analyze.js';
+const BUDGET_RULE = 'no-split-typesafe-budget';
+const BUDGET_FIX =
+  'Fix: spend only through `typesafeBudget.reserveCalls(spansForJev.length)` before `jevAdapter.analyzeSpans(...)`, return the abstention graph when it is not admitted, and call `typesafeBudget.settleReservation(reservation.reservation, billedCalls())` once in the `finally` of the try that runs the pipeline.';
+const SPLIT_BUDGET = /\b(wouldExceed|recordCalls|isStopped)\b/g;
+const SPLIT_BUDGET_KEY = /\[\s*(['"`])(wouldExceed|recordCalls|isStopped|reserveCalls|settleReservation)\1\s*\]/g;
+const escapeRe = (text) => text.replace(/[$]/g, '\\$');
+
+function functionAt(code, declIndex, name) {
+  const paramsOpen = code.indexOf('(', declIndex);
+  const bodyOpen = code.indexOf('{', matchingClose(code, paramsOpen, '(', ')'));
+  return { name, decl: declIndex, nameAt: code.indexOf(name, declIndex), open: bodyOpen, close: matchingClose(code, bodyOpen) };
+}
+
+function innermostFunction(code, index) {
+  let best = null;
+  for (const m of code.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g)) {
+    const fn = functionAt(code, m.index, m[1]);
+    if (fn.open < index && index < fn.close && (!best || fn.open > best.open)) best = fn;
+  }
+  return best;
+}
+
+function blockHead(code, open) {
+  return code.slice(code.lastIndexOf('\n', open) + 1, open + 1);
+}
+
+function directMethodRefsOnly(code, name, report) {
+  for (const m of code.matchAll(new RegExp(`\\b${name}\\b`, 'g'))) {
+    const before = code.slice(Math.max(0, m.index - 80), m.index);
+    const called = /\.\s*$/.test(before) && new RegExp(`^${name}\\s*\\(`).test(code.slice(m.index));
+    const probed = /\btypeof\s+[A-Za-z_$][\w$]*\s*\.\s*$/.test(before);
+    if (!called && !probed) report(m.index, `\`${name}\` is aliased or passed around instead of called directly, so this rule cannot see when it runs.`);
+  }
+}
+
+/**
+ * Live Jev spend is one reserve before the provider call and one settle in
+ * finally (PR #139, #150, #153, #182, #188). server.js may not touch the
+ * budget's spend API at all.
+ */
+export function lintSplitTypesafeBudget(file, src, { isAnalyze = file === ANALYZE } = {}) {
+  const code = maskNonCode(src);
+  const withStrings = maskNonCode(src, { keepStrings: true });
+  const problems = [];
+  const report = (index, message) => problems.push({ file, line: lineOf(src, index), rule: BUDGET_RULE, message: `${message} ${BUDGET_FIX}` });
+
+  for (const m of code.matchAll(SPLIT_BUDGET)) {
+    report(m.index, `\`${m[0]}\` is the check-then-record budget API: overlapping analyses both pass the check and together overspend (PR #139, #150), and calls after a timeout are never recorded (PR #153, #182).`);
+  }
+  for (const m of withStrings.matchAll(SPLIT_BUDGET_KEY)) {
+    report(m.index, `\`${m[0]}\` reaches the budget API through a computed key, which hides the spend from this rule.`);
+  }
+  if (!isAnalyze) {
+    for (const m of code.matchAll(/\b(reserveCalls|settleReservation)\b/g)) {
+      report(m.index, `server.js must not reserve or settle (\`${m[0]}\`); analyze() owns the reservation, and settlements reach server.js through onBudgetSettlement.`);
+    }
+    return problems;
+  }
+
+  directMethodRefsOnly(code, 'reserveCalls', report);
+  directMethodRefsOnly(code, 'settleReservation', report);
+  const reserves = [...code.matchAll(/\.\s*reserveCalls\s*\(/g)];
+  const settles = [...code.matchAll(/\.\s*settleReservation\s*\(/g)];
+  const jevCalls = [...code.matchAll(/\bjevAdapter\s*\.\s*analyzeSpans\s*\(/g)];
+  if (reserves.length !== 1) report(reserves[1]?.index ?? 0, `analyze.js must call reserveCalls exactly once; found ${reserves.length}.`);
+  if (settles.length !== 1) report(settles[1]?.index ?? 0, `analyze.js must call settleReservation exactly once; found ${settles.length}.`);
+  if (jevCalls.length !== 1) report(jevCalls[1]?.index ?? 0, `analyze.js must call jevAdapter.analyzeSpans exactly once; found ${jevCalls.length}.`);
+  const decl = /\bexport\s+async\s+function\s+analyze\s*\(/.exec(code);
+  if (!decl) report(0, 'analyze.js has no `export async function analyze(` to check.');
+  if (!decl || reserves.length !== 1 || settles.length !== 1 || jevCalls.length !== 1) return problems;
+  const analyzeFn = functionAt(code, decl.index, 'analyze');
+  const inAnalyze = (k) => k > analyzeFn.open && k < analyzeFn.close;
+
+  // The reservation is taken in analyze(), directly or through the one helper
+  // wrapping reserveCalls, as `const X = ...;` then `if (!X.admitted) { return`.
+  const reserveAt = reserves[0].index;
+  const helper = inAnalyze(reserveAt) ? null : innermostFunction(code, reserveAt);
+  if (helper) {
+    const uses = [...code.matchAll(new RegExp(`\\b${escapeRe(helper.name)}\\b`, 'g'))].filter((m) => m.index !== helper.nameAt);
+    if (uses.length !== 1) report(uses[1]?.index ?? helper.decl, `The reserve helper \`${helper.name}\` must be called exactly once, from analyze(); found ${uses.length} use(s).`);
+  }
+  const siteRe = helper
+    ? new RegExp(`\\bconst\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${escapeRe(helper.name)}\\s*\\(`, 'g')
+    : /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*[A-Za-z_$][\w$]*\s*\.\s*reserveCalls\s*\(/g;
+  const site = [...code.matchAll(siteRe)].find((m) => inAnalyze(m.index));
+  if (!site) {
+    report(reserveAt, 'analyze() must take the reservation as `const admission = ...reserveCalls(...)` (directly or through its one helper) so the admission result is checked.');
+    return problems;
+  }
+  const siteAt = site.index;
+  const guard = new RegExp(`^\\s*if\\s*\\(\\s*!\\s*${escapeRe(site[1])}\\s*\\.\\s*admitted\\s*\\)\\s*\\{\\s*return\\b`);
+  if (!guard.test(code.slice(code.indexOf(';', siteAt) + 1))) {
+    report(siteAt, `The admission must be followed directly by \`if (!${site[1]}.admitted) { return ... }\`; an empty or missing guard runs Jev without a reservation.`);
+  }
+  const siteBlock = enclosingBlock(code, siteAt);
+  if (siteBlock !== analyzeFn.open && !/^\s*if\s*\(\s*jevAdapter\s*\.\s*mode\s*===\s*(['"])live\1\s*&&\s*typesafeBudget\s*\)\s*\{$/.test(blockHead(withStrings, siteBlock))) {
+    report(siteAt, "The reservation must sit directly in analyze() or in `if (jevAdapter.mode === 'live' && typesafeBudget) {`; any other condition can skip it.");
+  }
+  const jevAt = jevCalls[0].index;
+  if (siteAt > jevAt) report(siteAt, 'reserveCalls must run before jevAdapter.analyzeSpans.');
+
+  // The settle runs in the finally of a try in analyze() that starts after the
+  // reservation and contains the provider call (directly, or every call of the
+  // one nested function that makes it), with no return or throw ahead of it.
+  const settleAt = settles[0].index;
+  let fin = null;
+  for (const m of code.matchAll(/\bfinally\s*\{/g)) {
+    const open = m.index + m[0].length - 1;
+    const close = matchingClose(code, open);
+    if (open < settleAt && settleAt < close && (!fin || open > fin.open)) fin = { at: m.index, open, close };
+  }
+  if (!fin) {
+    report(settleAt, 'settleReservation must run in a `finally` block so a throw or timeout still settles the reservation.');
+    return problems;
+  }
+  const tryClose = code.lastIndexOf('}', fin.at);
+  const tryOpen = [...code.matchAll(/\btry\s*\{/g)].map((m) => m.index + m[0].length - 1).find((open) => matchingClose(code, open) === tryClose) ?? -1;
+  if (tryOpen === -1 || tryOpen < siteAt || !inAnalyze(tryOpen) || innermostFunction(code, tryOpen)?.name !== 'analyze') {
+    report(settleAt, 'The try/finally that settles must be in analyze() itself and start after the reservation is taken.');
+  } else {
+    const inTry = (k) => k > tryOpen && k < tryClose;
+    const runner = innermostFunction(code, jevAt);
+    if (runner && runner.name !== 'analyze') {
+      const calls = [...code.matchAll(new RegExp(`\\b${escapeRe(runner.name)}\\b`, 'g'))].filter((m) => m.index !== runner.nameAt);
+      if (calls.length === 0 || calls.some((m) => !inTry(m.index))) report(jevAt, `\`${runner.name}\` makes the provider call, so it may only be used inside the try whose finally settles.`);
+    } else if (!inTry(jevAt)) {
+      report(jevAt, 'jevAdapter.analyzeSpans must run inside the try whose finally settles.');
+    }
+  }
+  if (/\b(return|throw)\b/.test(code.slice(fin.open, settleAt))) report(settleAt, 'A return or throw in the finally ahead of settleReservation skips the settle.');
+  const settleBlock = enclosingBlock(code, settleAt);
+  if (settleBlock !== fin.open && !/^\s*if\s*\(\s*reservation\s*\)\s*\{$/.test(blockHead(code, settleBlock))) {
+    report(settleAt, 'settleReservation must sit directly in the finally or in `if (reservation) {`; any other condition can skip it.');
+  }
+  return problems;
+}
+
 const STOP = new Set('the a an and or of to in on for is are be this that it its by with as at from not no do does when then than into only so we our if else'.split(' '));
 const words = (text) =>
   text
@@ -294,7 +437,8 @@ export async function lintRepo(root = process.cwd()) {
   const read = (rel) => readFile(join(root, rel), 'utf8');
   const problems = [];
   const server = await read(SERVER);
-  problems.push(...lintSplitLiveUrlQuota(SERVER, server), ...lintFetchSlotScope(SERVER, server));
+  problems.push(...lintSplitLiveUrlQuota(SERVER, server), ...lintFetchSlotScope(SERVER, server), ...lintSplitTypesafeBudget(SERVER, server));
+  problems.push(...lintSplitTypesafeBudget(ANALYZE, await read(ANALYZE)));
   for (const rel of COMMENT_GUARDED) {
     let src;
     try {

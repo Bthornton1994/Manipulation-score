@@ -650,14 +650,12 @@ test('fixture /analyze keeps the production body when narrow shadow is off and w
     const server = await listen(
       createServer(config, {
         typesafeBudget: {
-          isStopped() {
-            return false;
+          reserveCalls(maxCalls) {
+            budgetCalls.push(maxCalls);
+            return { admitted: true, reservation: Object.freeze({}), reservedCalls: maxCalls, month: '2026-09' };
           },
-          wouldExceed() {
-            return false;
-          },
-          recordCalls(count) {
-            budgetCalls.push(count);
+          settleReservation(_reservation, actualCalls) {
+            budgetCalls.push(actualCalls);
             return { shouldWarn: false };
           }
         },

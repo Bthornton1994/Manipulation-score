@@ -1,9 +1,8 @@
-// Durable ESTIMATED TypeSafe budget counter store. Persists month, call
-// counts, token estimates, and warn flag only. Never stores article text,
-// span text, URLs, or credentials. Separate from systemd LoadCredential.
-//
-// Concurrency: exclusive lock file (O_EXCL create) + atomic tmp/rename write.
+// Persists only month, call count, token estimate and warn flag: never article
+// text, span text, URLs or credentials. Writers hold an O_EXCL lock file and
+// write through a per-write temp file renamed over the store.
 
+import { randomBytes } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
@@ -62,9 +61,7 @@ export function acquireBudgetStoreLock(storePath, io = {}, { maxAttempts = 200, 
           } finally {
             try {
               resolvedIo.unlinkSync(lockPath);
-            } catch {
-              // Best-effort unlock.
-            }
+            } catch {}
           }
         }
       };
@@ -126,9 +123,16 @@ export function writeBudgetStore(storePath, record, io = {}) {
     throw new Error('refusing to write invalid typesafe budget store record');
   }
   resolvedIo.mkdirSync(dirname(storePath), { recursive: true });
-  const tmpPath = `${storePath}.tmp`;
-  resolvedIo.writeFileSync(tmpPath, `${JSON.stringify(payload)}\n`, { encoding: 'utf8', mode: 0o600 });
-  resolvedIo.renameSync(tmpPath, storePath);
+  const tmpPath = `${storePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    resolvedIo.writeFileSync(tmpPath, `${JSON.stringify(payload)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    resolvedIo.renameSync(tmpPath, storePath);
+  } catch (err) {
+    try {
+      resolvedIo.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
 }
 
 /**

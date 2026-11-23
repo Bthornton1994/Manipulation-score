@@ -415,14 +415,12 @@ test('enabled /analyze keeps the production body, logs provenance, and survives 
   const schema = JSON.parse(await readFile('schemas/jev-decision-contract.v1.json', 'utf8'));
   const recorded = [];
   const typesafeBudget = {
-    isStopped() {
-      return false;
+    reserveCalls(maxCalls) {
+      recorded.push(maxCalls);
+      return { admitted: true, reservation: Object.freeze({}), reservedCalls: maxCalls, month: '2026-09' };
     },
-    wouldExceed() {
-      return false;
-    },
-    recordCalls(count) {
-      recorded.push(count);
+    settleReservation(_reservation, actualCalls) {
+      recorded.push(actualCalls);
       return { shouldWarn: false };
     }
   };

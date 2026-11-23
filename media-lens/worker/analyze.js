@@ -15,6 +15,28 @@ import { enginePreparation } from './prepare.js';
 
 const SPAN_ROLES_EXCLUDED_FROM_JEV = new Set(['boilerplate', 'byline_meta']);
 const TIMED_OUT = Symbol('media-lens-analysis-timed-out');
+export const SETTLE_GRACE_MS = 500;
+
+const BUDGET_STORE_UNAVAILABLE_MESSAGE =
+  'The TypeSafe ESTIMATED budget record could not be read or updated, so no live Jev analysis was performed.';
+const BUDGET_REFUSAL_MESSAGES = Object.freeze({
+  store_unavailable: BUDGET_STORE_UNAVAILABLE_MESSAGE,
+  budget_stopped: 'TypeSafe ESTIMATED monthly spend reached the configured stop threshold, so no live Jev analysis was performed.',
+  would_exceed: 'This analysis would exceed the configured TypeSafe ESTIMATED monthly budget, so no live Jev analysis was performed.'
+});
+
+function reserveLiveBudget(typesafeBudget, callCount) {
+  if (typeof typesafeBudget.reserveCalls !== 'function' || typeof typesafeBudget.settleReservation !== 'function') {
+    return { admitted: false, reason: 'store_unavailable' };
+  }
+  try {
+    const admission = typesafeBudget.reserveCalls(callCount);
+    if (admission?.admitted === true && admission.reservation) return admission;
+    return { admitted: false, reason: Object.hasOwn(BUDGET_REFUSAL_MESSAGES, admission?.reason) ? admission.reason : 'store_unavailable' };
+  } catch {
+    return { admitted: false, reason: 'store_unavailable' };
+  }
+}
 
 function oversizedInputMessage(prepared) {
   if (prepared.artifact.inputMode === 'url') return LIVE_URL_OVERSIZED_MESSAGE;
@@ -130,7 +152,8 @@ async function buildAbstentionOnlyGraph({
  * @param {object} args.jevAdapter - created by adapters/jev.js createJevAdapter
  * @param {object} args.newsjackAdapter - created by adapters/newsjack.js createNewsjackAdapter
  * @param {object|null} [args.classifierDevAdapter] - evaluation-only classifier.dev adapter
- * @param {object|null} [args.typesafeBudget] - in-process ESTIMATED monthly budget tracker
+ * @param {object|null} [args.typesafeBudget] - ESTIMATED monthly budget; live Jev spends only through reserveCalls/settleReservation
+ * @param {function|null} [args.onBudgetSettlement] - receives the settlement result once the reservation is settled
  * @param {boolean} args.userAssertedPublic
  * @param {string|null} args.consentAt
  * @param {boolean} args.disclosureShown
@@ -142,6 +165,7 @@ export async function analyze({
   newsjackAdapter,
   classifierDevAdapter = null,
   typesafeBudget = null,
+  onBudgetSettlement = null,
   userAssertedPublic,
   consentAt,
   disclosureShown = true
@@ -216,35 +240,20 @@ export async function analyze({
       consentAt
     });
   }
-  if (jevAdapter.mode === 'live' && typesafeBudget?.isStoreUnavailable?.()) {
-    return buildAbstentionOnlyGraph({
-      prepared,
-      reason: 'engine_unavailable',
-      message: 'The TypeSafe ESTIMATED budget record could not be read or updated, so no live Jev analysis was performed.',
-      config,
-      userAssertedPublic,
-      consentAt
-    });
-  }
-  if (jevAdapter.mode === 'live' && typesafeBudget?.isStopped?.()) {
-    return buildAbstentionOnlyGraph({
-      prepared,
-      reason: 'engine_unavailable',
-      message: 'TypeSafe ESTIMATED monthly spend reached the configured stop threshold, so no live Jev analysis was performed.',
-      config,
-      userAssertedPublic,
-      consentAt
-    });
-  }
-  if (jevAdapter.mode === 'live' && typesafeBudget?.wouldExceed?.(spansForJev.length)) {
-    return buildAbstentionOnlyGraph({
-      prepared,
-      reason: 'engine_unavailable',
-      message: 'This analysis would exceed the configured TypeSafe ESTIMATED monthly budget, so no live Jev analysis was performed.',
-      config,
-      userAssertedPublic,
-      consentAt
-    });
+  let reservation = null;
+  if (jevAdapter.mode === 'live' && typesafeBudget) {
+    const admission = reserveLiveBudget(typesafeBudget, spansForJev.length);
+    if (!admission.admitted) {
+      return buildAbstentionOnlyGraph({
+        prepared,
+        reason: 'engine_unavailable',
+        message: BUDGET_REFUSAL_MESSAGES[admission.reason],
+        config,
+        userAssertedPublic,
+        consentAt
+      });
+    }
+    reservation = admission;
   }
 
   const startedAt = new Date().toISOString();
@@ -253,9 +262,8 @@ export async function analyze({
   // immediately rather than continuing to run and retry in the background
   // after the caller has already been served an abstention graph.
   const pipelineAbortController = new AbortController();
-  // Live Jev calls that completed (or were started and counted) before a
-  // timeout must still reach server-side budget accounting.
   let liveJevCalls = 0;
+  let jevReported = false;
 
   function pipelineTimedOut() {
     return pipelineAbortController.signal.aborted;
@@ -268,8 +276,9 @@ export async function analyze({
       { kind: prepared.artifact.kind, title: prepared.artifact.title },
       { signal }
     );
-    if (jevAdapter.mode === 'live' && Number.isInteger(jevResult?.calls) && jevResult.calls > 0) {
+    if (jevAdapter.mode === 'live' && Number.isSafeInteger(jevResult?.calls) && jevResult.calls >= 0) {
       liveJevCalls = jevResult.calls;
+      jevReported = true;
     }
     if (pipelineTimedOut()) return TIMED_OUT;
 
@@ -412,30 +421,25 @@ export async function analyze({
     timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
   });
 
-  const pipelinePromise = runPipeline();
+  const billedCalls = () => {
+    if (jevAdapter.mode !== 'live') return 0;
+    if (jevReported || !reservation) return liveJevCalls;
+    return reservation.reservedCalls;
+  };
+
   try {
+    const pipelinePromise = runPipeline();
     const result = await Promise.race([pipelinePromise, timeoutPromise]);
     if (result === TIMED_OUT) {
       pipelineAbortController.abort();
-      // Prefer calls already counted after Jev returned. If timeout fired
-      // mid-Jev, allow a short grace for a well-behaved adapter to settle
-      // and report its calls — but never wait forever (hanging adapters
-      // must not block the timeout abstention).
-      if (liveJevCalls === 0 && jevAdapter.mode === 'live') {
-        await Promise.race([
-          pipelinePromise.then(
-            () => {},
-            () => {}
-          ),
-          new Promise((resolve) => setTimeout(resolve, 100))
-        ]);
-      } else {
-        // Keep the losing pipeline from becoming an unhandled rejection if
-        // it later throws after abort, without delaying the response.
-        pipelinePromise.then(
-          () => {},
-          () => {}
-        );
+      const settled = pipelinePromise.then(
+        () => {},
+        () => {}
+      );
+      if (!jevReported && jevAdapter.mode === 'live') {
+        let graceTimer;
+        await Promise.race([settled, new Promise((resolve) => (graceTimer = setTimeout(resolve, SETTLE_GRACE_MS)))]);
+        clearTimeout(graceTimer);
       }
       return buildAbstentionOnlyGraph({
         prepared,
@@ -444,12 +448,20 @@ export async function analyze({
         config,
         userAssertedPublic,
         consentAt,
-        liveJevCalls: jevAdapter.mode === 'live' ? liveJevCalls : 0
+        liveJevCalls: billedCalls()
       });
     }
     return result;
   } finally {
     clearTimeout(timer);
+    if (reservation) {
+      const settlement = typesafeBudget.settleReservation(reservation.reservation, billedCalls());
+      if (typeof onBudgetSettlement === 'function') {
+        try {
+          onBudgetSettlement(settlement);
+        } catch {}
+      }
+    }
   }
 }
 

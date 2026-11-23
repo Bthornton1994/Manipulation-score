@@ -106,6 +106,17 @@ function readStrictInt(env, name, fallback, { min = 0, max = 100000 } = {}) {
   return parsed;
 }
 
+function readStrictDecimal(env, name, fallback, { min = 0, max = 100000, exclusiveMin = false } = {}) {
+  const raw = env[name];
+  if (raw == null || String(raw).trim() === '') return fallback;
+  const text = String(raw).trim();
+  const parsed = /^\d+(\.\d+)?$/.test(text) ? Number(text) : NaN;
+  if (!Number.isFinite(parsed) || (exclusiveMin ? parsed <= min : parsed < min) || parsed > max) {
+    throw new RangeError(`Invalid ${name}: expected decimal in ${exclusiveMin ? '(' : '['}${min}, ${max}]`);
+  }
+  return parsed;
+}
+
 function readNumber(env, name, fallback, { min = 0, max = 1 } = {}) {
   const raw = env[name];
   if (raw == null || raw === '') return fallback;
@@ -208,20 +219,20 @@ export function loadConfig(env = process.env) {
       )
     },
     typesafeBudget: {
-      estimatedUsdPerCall: readNumber(
+      estimatedUsdPerCall: readStrictDecimal(
         env,
         'MEDIA_LENS_TYPESAFE_ESTIMATED_USD_PER_CALL',
         DEFAULT_TYPESAFE_BUDGET.estimatedUsdPerCall,
-        { min: 0, max: 10 }
+        { min: 0, max: 10, exclusiveMin: true }
       ),
-      estimatedTokensPerCall: readInt(
+      estimatedTokensPerCall: readStrictInt(
         env,
         'MEDIA_LENS_TYPESAFE_ESTIMATED_TOKENS_PER_CALL',
         DEFAULT_TYPESAFE_BUDGET.estimatedTokensPerCall,
         { min: 1, max: 1000000 }
       ),
-      warnUsd: readNumber(env, 'MEDIA_LENS_TYPESAFE_BUDGET_WARN_USD', DEFAULT_TYPESAFE_BUDGET.warnUsd, { min: 0, max: 100000 }),
-      stopUsd: readNumber(env, 'MEDIA_LENS_TYPESAFE_BUDGET_STOP_USD', DEFAULT_TYPESAFE_BUDGET.stopUsd, { min: 0, max: 100000 }),
+      warnUsd: readStrictDecimal(env, 'MEDIA_LENS_TYPESAFE_BUDGET_WARN_USD', DEFAULT_TYPESAFE_BUDGET.warnUsd, { min: 0, max: 100000 }),
+      stopUsd: readStrictDecimal(env, 'MEDIA_LENS_TYPESAFE_BUDGET_STOP_USD', DEFAULT_TYPESAFE_BUDGET.stopUsd, { min: 0, max: 100000 }),
       storeFile:
         typeof env.MEDIA_LENS_TYPESAFE_BUDGET_FILE === 'string' && env.MEDIA_LENS_TYPESAFE_BUDGET_FILE
           ? env.MEDIA_LENS_TYPESAFE_BUDGET_FILE

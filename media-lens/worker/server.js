@@ -662,24 +662,21 @@ export function createServer(config = loadConfig(), options = {}) {
           newsjackAdapter,
           classifierDevAdapter,
           typesafeBudget,
+          onBudgetSettlement: (settlement) => {
+            if (!settlement?.shouldWarn) return;
+            const alertMessage = buildBudgetWarnAlert({
+              estimatedUsd: settlement.estimatedUsd,
+              warnUsd: config.typesafeBudget.warnUsd,
+              stopUsd: config.typesafeBudget.stopUsd,
+              basis: settlement.basis,
+              calculationInputs: settlement.calculationInputs
+            });
+            alertTransport.send(alertMessage).catch(() => {});
+          },
           userAssertedPublic: true,
           consentAt,
           disclosureShown: true
         });
-
-        if (jevAdapter.mode === 'live' && (rawGraph.engine?.jev?.calls || 0) > 0) {
-          const budgetRecord = typesafeBudget.recordCalls(rawGraph.engine.jev.calls);
-          if (budgetRecord.shouldWarn) {
-            const alertMessage = buildBudgetWarnAlert({
-              estimatedUsd: budgetRecord.estimatedUsd,
-              warnUsd: config.typesafeBudget.warnUsd,
-              stopUsd: config.typesafeBudget.stopUsd,
-              basis: budgetRecord.basis,
-              calculationInputs: budgetRecord.calculationInputs
-            });
-            alertTransport.send(alertMessage).catch(() => {});
-          }
-        }
 
         // H1: never serve a document that fails its own schema.
         const graph = await validateOrAbstain({ graph: rawGraph, prepared, config, consentAt });

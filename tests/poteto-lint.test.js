@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { lintComments, lintFetchSlotScope, lintRepo, lintSplitLiveUrlQuota, maskNonCode } from '../scripts/poteto-lint.js';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ANALYZE, SERVER, lintComments, lintFetchSlotScope, lintRepo, lintSplitLiveUrlQuota, lintSplitTypesafeBudget, maskNonCode } from '../scripts/poteto-lint.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -183,6 +185,71 @@ test('comment rules flag restating comments, untracked TODOs and history prose',
   ].join('\n');
   const rules = lintComments('x.js', src).map((p) => `${p.line}:${p.rule}`);
   assert.deepEqual(rules, ['1:no-restating-comments', '3:no-todo-without-issue', '5:no-restating-comments']);
+});
+
+const BASELINE_C8B1922_BUDGET_SHAPE = `
+async function handle() {
+  if (config.typesafeBudget && typesafeBudget.isStoreUnavailable()) return abstain();
+  if (typesafeBudget.isStopped()) return abstain();
+  if (typesafeBudget.wouldExceed(spans.length)) return abstain();
+  const graph = await analyze({ prepared });
+  typesafeBudget.recordCalls(graph.liveJevCalls);
+}
+`;
+
+const realAnalyze = () => readFileSync(join(ROOT, ANALYZE), 'utf8');
+const budgetProblems = (src) => lintSplitTypesafeBudget(ANALYZE, src);
+function mutateAnalyze(from, to) {
+  const src = realAnalyze();
+  assert.ok(src.includes(from), `analyze.js no longer contains the mutation anchor: ${from}`);
+  return src.replace(from, to);
+}
+
+test('no-split-typesafe-budget flags the c8b1922 check-then-record shape in server.js and names the fix', () => {
+  const problems = lintSplitTypesafeBudget(SERVER, BASELINE_C8B1922_BUDGET_SHAPE);
+  assert.deepEqual(problems.map((p) => p.line), [4, 5, 7]);
+  for (const p of problems) {
+    assert.equal(p.rule, 'no-split-typesafe-budget');
+    assert.match(p.message, /reserveCalls\(spansForJev\.length\)/);
+    assert.match(p.message, /settleReservation\(reservation\.reservation, billedCalls\(\)\)/);
+  }
+  assert.ok(lintSplitTypesafeBudget(SERVER, 'typesafeBudget.reserveCalls(2);\n').length > 0, 'server.js may not reserve');
+  assert.ok(lintSplitTypesafeBudget(SERVER, 'typesafeBudget.settleReservation(r, 1);\n').length > 0, 'server.js may not settle');
+});
+
+test('the real analyze.js and server.js pass no-split-typesafe-budget', () => {
+  assert.deepEqual(budgetProblems(realAnalyze()), []);
+  assert.deepEqual(lintSplitTypesafeBudget(SERVER, readFileSync(join(ROOT, SERVER), 'utf8')), []);
+});
+
+test('no-split-typesafe-budget resists empty-guard, dead-condition, comment, template, computed-key and alias bypasses', () => {
+  const bypasses = {
+    emptyGuard: mutateAnalyze('if (!admission.admitted) {\n      return', 'if (!admission.admitted) {}\n    if (admission.never) {\n      return'),
+    deadCondition: mutateAnalyze("if (jevAdapter.mode === 'live' && typesafeBudget) {", "if (jevAdapter.mode === 'live' && typesafeBudget && false) {"),
+    commentedReserve: mutateAnalyze(
+      'const admission = reserveLiveBudget(typesafeBudget, spansForJev.length);',
+      '// const admission = reserveLiveBudget(typesafeBudget, spansForJev.length);\n    const admission = { admitted: true, reservation: {} };'
+    ),
+    templateRecord: `${realAnalyze()}\nconst note = \`\${typesafeBudget.recordCalls(1)}\`;\n`,
+    templateWouldExceed: `${realAnalyze()}\nconst note = \`budget \${typesafeBudget.wouldExceed(1) ? 'x' : 'y'}\`;\n`,
+    computedKey: `${realAnalyze()}\ntypesafeBudget['recordCalls'](1);\n`,
+    aliasReserve: `${realAnalyze()}\nconst spend = typesafeBudget.reserveCalls;\n`,
+    secondReserve: `${realAnalyze()}\ntypesafeBudget.reserveCalls(1);\n`,
+    secondSettle: `${realAnalyze()}\ntypesafeBudget.settleReservation(token, 0);\n`,
+    returnBeforeSettle: mutateAnalyze('} finally {\n    clearTimeout(timer);', '} finally {\n    if (config.skip) return;\n    clearTimeout(timer);'),
+    conditionedSettle: mutateAnalyze('    if (reservation) {\n      const settlement', '    if (reservation && config.settle) {\n      const settlement'),
+    pipelineOutsideTry: mutateAnalyze('  try {\n    const pipelinePromise = runPipeline();', '  const pipelinePromise = runPipeline();\n  try {')
+  };
+  for (const [name, src] of Object.entries(bypasses)) {
+    const problems = budgetProblems(src);
+    assert.ok(problems.length > 0, `${name} was not flagged`);
+    assert.ok(problems.every((p) => p.rule === 'no-split-typesafe-budget'), name);
+  }
+});
+
+test('budget API names inside comments and plain strings do not trip no-split-typesafe-budget in server.js', () => {
+  const src = "// recordCalls() and wouldExceed() are gone\nconst s = 'typesafeBudget.reserveCalls(2)';\n";
+  assert.deepEqual(lintSplitTypesafeBudget(SERVER, src), []);
 });
 
 test('the repository lints clean', async () => {

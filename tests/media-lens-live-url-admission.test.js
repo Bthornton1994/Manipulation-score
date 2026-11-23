@@ -7,7 +7,7 @@ import { createAuditLogger } from '../media-lens/worker/audit.js';
 import { claimFetchSlot, createLiveUrlAdmissionController } from '../media-lens/worker/rate-limit.js';
 import { rateLimitHostKeys } from '../media-lens/worker/host-key.js';
 import { TRAFILATURA_VERSION } from '../media-lens/worker/trafilatura-extract.js';
-import { runModels } from '../media-lens/formal/run-models.js';
+import { runLiveUrlModel } from '../media-lens/formal/run-models.js';
 
 function requestJson(server, body) {
   return new Promise((resolve, reject) => {
@@ -210,10 +210,8 @@ test('PR #124 (Codex P2): the fetch slot is released before Jev analysis starts'
     createServer(config, {
       auditLogger: createAuditLogger({ write: () => {} }),
       typesafeBudget: {
-        isStoreUnavailable: () => false,
-        isStopped: () => false,
-        wouldExceed: () => false,
-        recordCalls: () => ({ shouldWarn: false })
+        reserveCalls: (maxCalls) => ({ admitted: true, reservation: Object.freeze({}), reservedCalls: maxCalls, month: '2026-09' }),
+        settleReservation: () => ({ shouldWarn: false })
       },
       extractImpl: async () => ({
         status: 'ok',
@@ -516,5 +514,5 @@ test('a synchronous fetch throw over HTTP still frees the slot for the next requ
 });
 
 test('verify:models reproduces every baseline bug and finds no controller violation', async () => {
-  assert.deepEqual(await runModels({ log: () => {} }), []);
+  assert.deepEqual(await runLiveUrlModel({ log: () => {} }), []);
 });

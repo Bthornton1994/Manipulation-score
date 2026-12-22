@@ -9,7 +9,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer, validateOrAbstain } from '../media-lens/worker/server.js';
 import { loadConfig } from '../media-lens/worker/config.js';
 import { validate } from '../media-lens/schema/validate.js';
@@ -92,9 +94,12 @@ test('H1: a mock Jev returning an out-of-taxonomy choice for every span never pr
     });
   });
   const mockJevAddress = mockJev.address();
+  // The default store is a production path. Live calls fail closed when it is unwritable.
+  const budgetDir = await mkdtemp(join(tmpdir(), 'media-lens-h1-budget-'));
 
   const config = loadConfig({
     MEDIA_LENS_MODE: 'live',
+    MEDIA_LENS_TYPESAFE_BUDGET_FILE: join(budgetDir, 'typesafe-budget.json'),
     MEDIA_LENS_ENABLE_LIVE: 'true',
     MEDIA_LENS_ENABLE_LIVE_URL: 'true',
     MEDIA_LENS_TYPESAFE_API_KEY: 'test-key',

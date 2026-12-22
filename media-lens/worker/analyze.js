@@ -465,7 +465,7 @@ export async function analyze({
   } finally {
     clearTimeout(timer);
     if (reservation) {
-      const settlement = typesafeBudget.settleReservation(reservation.reservation, billedCalls());
+      const settlement = typesafeBudget.settleReservation(reservation.reservation, billedCalls(), { callsUnknown: callsUnknown() });
       if (typeof onBudgetSettlement === 'function') {
         try {
           onBudgetSettlement(settlement);

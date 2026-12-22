@@ -272,6 +272,46 @@ function blockHead(code, open) {
   return code.slice(code.lastIndexOf('\n', open) + 1, open + 1);
 }
 
+// True when nothing but `;`, `{` or `}` precedes the statement at `index`, so
+// an unbraced `if (x)`, `else`, `&&` or label cannot guard it.
+function startsStatement(code, index) {
+  return /(^|[;{}])\s*$/.test(code.slice(0, index));
+}
+
+const lineStart = (code, index) => code.lastIndexOf('\n', index) + 1;
+
+function computedKeysOnly(code, report) {
+  for (const m of code.matchAll(/\b(jevAdapter|typesafeBudget)\s*(?:\?\.\s*)?\[/g)) {
+    report(m.index, `\`${m[1]}[...]\` picks the method at run time, which hides the spend from this rule.`);
+  }
+}
+
+// jevAdapter and typesafeBudget may only be read in the forms this rule can
+// follow. Any other use (assigned, stored, passed on) makes an alias whose
+// calls the checks below would miss.
+function trackedObjectRefsOnly(code, { helperName, helperParams, analyzeParams }, report) {
+  const allowedAfter = {
+    jevAdapter: /^jevAdapter\s*\.\s*(mode|analyzeSpans)\b/,
+    typesafeBudget: /^typesafeBudget\s*\.\s*(reserveCalls|settleReservation)\b/
+  };
+  for (const m of code.matchAll(/\b(jevAdapter|typesafeBudget)\b/g)) {
+    const inParams = [analyzeParams, helperParams].some((p) => p && m.index > p.open && m.index < p.close);
+    if (inParams || allowedAfter[m[1]].test(code.slice(m.index))) continue;
+    const before = code.slice(0, m.index);
+    const after = code.slice(m.index + m[1].length);
+    if (m[1] === 'typesafeBudget') {
+      if (/&&\s*$/.test(before) && /^\s*\)\s*\{/.test(after)) continue;
+      if (helperName && new RegExp(`\\b${escapeRe(helperName)}\\s*\\(\\s*$`).test(before)) continue;
+    }
+    report(m.index, `\`${m[1]}\` is aliased or passed on here, so a call through the alias would escape this rule.`);
+  }
+}
+
+function paramsAt(code, declIndex) {
+  const open = code.indexOf('(', declIndex);
+  return { open, close: matchingClose(code, open, '(', ')') };
+}
+
 function directMethodRefsOnly(code, name, report) {
   for (const m of code.matchAll(new RegExp(`\\b${name}\\b`, 'g'))) {
     const before = code.slice(Math.max(0, m.index - 80), m.index);
@@ -298,13 +338,20 @@ export function lintSplitTypesafeBudget(file, src, { isAnalyze = file === ANALYZ
   for (const m of withStrings.matchAll(SPLIT_BUDGET_KEY)) {
     report(m.index, `\`${m[0]}\` reaches the budget API through a computed key, which hides the spend from this rule.`);
   }
+  computedKeysOnly(code, report);
   if (!isAnalyze) {
+    for (const m of code.matchAll(/\banalyzeSpans\b/g)) {
+      report(m.index, 'server.js must not call Jev itself (`analyzeSpans`); only analyze() may, under its reservation.');
+    }
     for (const m of code.matchAll(/\b(reserveCalls|settleReservation)\b/g)) {
       report(m.index, `server.js must not reserve or settle (\`${m[0]}\`); analyze() owns the reservation, and settlements reach server.js through onBudgetSettlement.`);
     }
     return problems;
   }
 
+  for (const m of code.matchAll(/\\u/g)) {
+    report(m.index, 'A unicode escape in code can spell a budget or provider method that this rule does not recognize.');
+  }
   directMethodRefsOnly(code, 'reserveCalls', report);
   directMethodRefsOnly(code, 'settleReservation', report);
   directMethodRefsOnly(code, 'analyzeSpans', report);
@@ -333,6 +380,11 @@ export function lintSplitTypesafeBudget(file, src, { isAnalyze = file === ANALYZ
     const uses = [...code.matchAll(new RegExp(`\\b${escapeRe(helper.name)}\\b`, 'g'))].filter((m) => m.index !== helper.nameAt);
     if (uses.length !== 1) report(uses[1]?.index ?? helper.decl, `The reserve helper \`${helper.name}\` must be called exactly once, from analyze(); found ${uses.length} use(s).`);
   }
+  trackedObjectRefsOnly(
+    code,
+    { helperName: helper?.name, helperParams: helper && paramsAt(code, helper.decl), analyzeParams: paramsAt(code, decl.index) },
+    report
+  );
   const siteRe = helper
     ? new RegExp(`\\bconst\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${escapeRe(helper.name)}\\s*\\(`, 'g')
     : /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*[A-Za-z_$][\w$]*\s*\.\s*reserveCalls\s*\(/g;
@@ -353,6 +405,9 @@ export function lintSplitTypesafeBudget(file, src, { isAnalyze = file === ANALYZ
   if (siteBlock !== analyzeFn.open && !(liveHead.test(blockHead(withStrings, siteBlock)) && enclosingBlock(code, siteBlock) === analyzeFn.open)) {
     report(siteAt, "The reservation must sit directly in analyze() or in `if (jevAdapter.mode === 'live' && typesafeBudget) {`; any other condition can skip it.");
   }
+  if (siteBlock !== analyzeFn.open && !startsStatement(code, lineStart(code, siteBlock))) {
+    report(siteAt, 'The block that reserves must be its own statement; an unbraced condition in front of it can skip the reservation.');
+  }
   const jevAt = jevCalls[0].index;
   if (siteAt > jevAt) report(siteAt, 'reserveCalls must run before jevAdapter.analyzeSpans.');
 
@@ -372,8 +427,8 @@ export function lintSplitTypesafeBudget(file, src, { isAnalyze = file === ANALYZ
   }
   const tryClose = code.lastIndexOf('}', fin.at);
   const tryOpen = [...code.matchAll(/\btry\s*\{/g)].map((m) => m.index + m[0].length - 1).find((open) => matchingClose(code, open) === tryClose) ?? -1;
-  if (tryOpen === -1 || tryOpen < siteAt || !inAnalyze(tryOpen) || innermostFunction(code, tryOpen)?.name !== 'analyze') {
-    report(settleAt, 'The try/finally that settles must be in analyze() itself and start after the reservation is taken.');
+  if (tryOpen === -1 || tryOpen < siteAt || enclosingBlock(code, tryOpen) !== analyzeFn.open || !startsStatement(code, code.lastIndexOf('try', tryOpen))) {
+    report(settleAt, 'The try/finally that settles must sit directly in analyze(), under no condition, and start after the reservation is taken.');
   } else {
     const inTry = (k) => k > tryOpen && k < tryClose;
     const runner = innermostFunction(code, jevAt);
@@ -384,10 +439,20 @@ export function lintSplitTypesafeBudget(file, src, { isAnalyze = file === ANALYZ
       report(jevAt, 'jevAdapter.analyzeSpans must run inside the try whose finally settles.');
     }
   }
-  if (/\b(return|throw)\b/.test(code.slice(fin.open, settleAt))) report(settleAt, 'A return or throw in the finally ahead of settleReservation skips the settle.');
+  if (/\b(return|throw|break|continue)\b/.test(code.slice(fin.open, settleAt))) report(settleAt, 'A return, throw, break or continue in the finally ahead of settleReservation skips the settle.');
   const settleBlock = enclosingBlock(code, settleAt);
   if (settleBlock !== fin.open && !(/^\s*if\s*\(\s*reservation\s*\)\s*\{$/.test(blockHead(code, settleBlock)) && enclosingBlock(code, settleBlock) === fin.open)) {
     report(settleAt, 'settleReservation must sit directly in the finally or in `if (reservation) {`; any other condition can skip it.');
+  }
+  const settleStatement = /(?:\bconst\s+[A-Za-z_$][\w$]*\s*=\s*)?\btypesafeBudget\s*$/.exec(code.slice(0, settleAt));
+  if (!settleStatement || !startsStatement(code, settleStatement.index) || (settleBlock !== fin.open && !startsStatement(code, lineStart(code, settleBlock)))) {
+    report(settleAt, 'settleReservation must be its own statement; an unbraced if, a short-circuit or a ternary in front of it can skip the settle.');
+  }
+  if (settleBlock !== fin.open) {
+    const assigned = [...code.slice(analyzeFn.open, analyzeFn.close).matchAll(/\breservation\s*=(?![=>])\s*([^;]*);/g)].map((m) => m[1].trim());
+    if (assigned.length !== 2 || assigned[0] !== 'null' || assigned[1] !== site[1]) {
+      report(settleAt, `\`if (reservation)\` only settles when analyze() sets \`let reservation = null;\` and then, once, \`reservation = ${site[1]};\`.`);
+    }
   }
   return problems;
 }

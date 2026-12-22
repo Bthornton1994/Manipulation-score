@@ -77,6 +77,7 @@ const REQUIRED_BUDGET_COVERAGE = Object.freeze([
   'late',
   'hang',
   'hang_cross_month',
+  'hung_calls_run',
   'double_settle_rejected',
   'roll',
   'fail_read',

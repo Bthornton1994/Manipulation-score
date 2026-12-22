@@ -10,7 +10,7 @@ export const DEFAULT_TYPESAFE_BUDGET_STORE_FILE = '/var/lib/media-lens/typesafe-
 export const TYPESAFE_BUDGET_STORE_VERSION = 1;
 export const BUDGET_STORE_LOCK_SUFFIX = '.lock';
 
-const ALLOWED_KEYS = new Set(['version', 'month', 'calls', 'estimatedTokens', 'warnEmitted', 'inFlightCalls']);
+const ALLOWED_KEYS = new Set(['version', 'month', 'calls', 'estimatedTokens', 'warnEmitted', 'inFlightCalls', 'carriedCalls']);
 const CALENDAR_MONTH = /^(19[7-9]\d|[2-9]\d{3})-(0[1-9]|1[0-2])$/;
 
 function defaultIo() {
@@ -89,6 +89,8 @@ export function sanitizeBudgetStoreRecord(raw) {
   if (typeof raw.warnEmitted !== 'boolean') return null;
   const inFlightCalls = raw.inFlightCalls === undefined ? 0 : raw.inFlightCalls;
   if (!Number.isSafeInteger(inFlightCalls) || inFlightCalls < 0 || inFlightCalls > raw.calls) return null;
+  const carriedCalls = raw.carriedCalls === undefined ? 0 : raw.carriedCalls;
+  if (!Number.isSafeInteger(carriedCalls) || carriedCalls < 0 || carriedCalls > inFlightCalls) return null;
   const record = {
     version: TYPESAFE_BUDGET_STORE_VERSION,
     month: raw.month,
@@ -97,6 +99,7 @@ export function sanitizeBudgetStoreRecord(raw) {
     warnEmitted: raw.warnEmitted
   };
   if (inFlightCalls > 0) record.inFlightCalls = inFlightCalls;
+  if (carriedCalls > 0) record.carriedCalls = carriedCalls;
   return record;
 }
 

@@ -479,6 +479,96 @@ test('open reservations carry across the month boundary so a peer cannot spend t
   assert.equal((await readStore(storePath)).calls, 4);
 });
 
+test('calls of unknown outcome settled just before midnight still count toward the next month', async () => {
+  for (const durable of [true, false]) {
+    const storePath = durable ? await tempStore('ml-atomic-hang-roll-') : null;
+    let clock = SEPT;
+    const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 1000, stopUsd: 4, storePath, now: () => clock });
+    const peer = durable ? createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 1000, stopUsd: 4, storePath, now: () => clock }) : budget;
+    const held = budget.reserveCalls(3);
+    budget.settleReservation(held.reservation, 3, { callsUnknown: true });
+    assert.equal(budget.getSnapshot().calls, 3);
+    assert.throws(() => budget.settleReservation(held.reservation, 3), TypeError);
+
+    clock = OCT;
+    assert.equal(peer.getSnapshot().calls, 3, 'the hung calls may run, and be billed, after midnight');
+    assert.deepEqual(peer.reserveCalls(2), { admitted: false, reason: 'would_exceed' });
+    assert.equal(peer.reserveCalls(1).admitted, true);
+  }
+});
+
+test('an open reservation carries into the next month only, even when every month is active', async () => {
+  const NOV = Date.UTC(2026, 10, 1, 0, 1, 0);
+  for (const durable of [true, false]) {
+    const storePath = durable ? await tempStore('ml-atomic-carry-once-') : null;
+    let clock = SEPT;
+    const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 1000, stopUsd: 100, storePath, now: () => clock });
+    const crashed = budget.reserveCalls(10);
+    assert.equal(crashed.admitted, true);
+
+    clock = OCT;
+    const october = budget.reserveCalls(2);
+    assert.equal(budget.getSnapshot().calls, 12);
+
+    clock = NOV;
+    assert.equal(budget.getSnapshot().calls, 2, 'November carries only the reservation October opened');
+    budget.settleReservation(october.reservation, 1);
+    assert.equal(budget.getSnapshot().calls, 1);
+    budget.settleReservation(crashed.reservation, 4);
+    assert.equal(budget.getSnapshot().calls, 5, 'a two-month-old settle refunds nothing and is charged in full');
+  }
+});
+
+test('a carried reservation and one opened this month are released separately', async () => {
+  const storePath = await tempStore('ml-atomic-split-');
+  let clock = SEPT;
+  const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 1000, stopUsd: 100, storePath, now: () => clock });
+  const september = budget.reserveCalls(5);
+  clock = OCT;
+  const october = budget.reserveCalls(3);
+  const open = await readStore(storePath);
+  assert.deepEqual([open.calls, open.inFlightCalls, open.carriedCalls], [8, 8, 5]);
+  budget.settleReservation(october.reservation, 1);
+  const afterOctober = await readStore(storePath);
+  assert.deepEqual([afterOctober.calls, afterOctober.inFlightCalls, afterOctober.carriedCalls], [6, 5, 5]);
+  budget.settleReservation(september.reservation, 0);
+  assert.deepEqual(await readStore(storePath), { version: 1, month: '2026-10', calls: 1, estimatedTokens: 1500, warnEmitted: false });
+});
+
+test('store records whose carried count is malformed or above the open count are refused', () => {
+  const base = { version: 1, month: '2026-10', calls: 5, estimatedTokens: 0, warnEmitted: false, inFlightCalls: 3 };
+  assert.deepEqual(sanitizeBudgetStoreRecord({ ...base, carriedCalls: 3 }), { ...base, carriedCalls: 3 });
+  for (const carriedCalls of [4, -1, 1.5, '1', null]) {
+    assert.equal(sanitizeBudgetStoreRecord({ ...base, carriedCalls }), null, String(carriedCalls));
+  }
+});
+
+test('analyze() keeps a hung or crashed Jev call open across the month boundary', async () => {
+  const adapters = {
+    hang: () => new Promise(() => {}),
+    crash: async () => {
+      throw new Error('adapter crashed mid-flight');
+    }
+  };
+  for (const [name, analyzeSpans] of Object.entries(adapters)) {
+    let clock = SEPT;
+    const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 1000, stopUsd: 2000, now: () => clock });
+    await analyze({
+      prepared: await multiSpanPrepared(),
+      config: timeoutConfig(30),
+      jevAdapter: { mode: 'live', analyzeSpans },
+      newsjackAdapter: createNewsjackAdapter({ mode: 'disabled' }),
+      typesafeBudget: budget,
+      userAssertedPublic: true,
+      consentAt: '2026-09-21T00:00:00.000Z'
+    }).catch((err) => assert.match(err.message, /adapter crashed/));
+    const september = budget.getSnapshot().calls;
+    assert.ok(september > 0, name);
+    clock = OCT;
+    assert.equal(budget.getSnapshot().calls, september, name);
+  }
+});
+
 test('a store whose month is not a real calendar month is refused, latches unavailable and is never overwritten', async () => {
   for (const month of ['2026-00', '2026-13', '2026-99', '0000-01']) {
     const raw = { version: 1, month, calls: 0, estimatedTokens: 0, warnEmitted: false };

@@ -13,6 +13,7 @@ import {
   earlyExitGraphs,
   liveAbstentionGraph,
   liveTimeoutAbstentionGraph,
+  liveUnknownTimeoutGraph,
   liveUrlGraph
 } from './helpers/media-lens-graphs.js';
 import {
@@ -662,6 +663,72 @@ test('an abstention-only graph after live Jev calls says the analysis stopped an
     await second.waitFor(() => second.byId('results').hidden === false);
     assert.equal(second.byId('result-title').textContent, NO_ANALYSIS_TITLE);
     assert.equal(second.announcements().at(-1), 'No analysis was run.');
+  } finally {
+    second.restore();
+  }
+});
+
+test('a timeout where Jev never reported says it is unknown whether spans were sent, and never that no analysis was run', async () => {
+  const graph = await liveUnknownTimeoutGraph();
+  assert.equal(graph.engine.jev.mode, 'live');
+  assert.equal(graph.engine.jev.calls, null);
+  assert.deepEqual(graph.privacy.external_processing.map((entry) => entry.occurred), ['unknown']);
+  const stopMessage = graph.abstentions.find((item) => item.reason === 'engine_unavailable').message;
+  const unknownNote =
+    'Prepared public spans from this page may have been sent to TypeSafe AI’s Jev service. Media Lens could not confirm whether they were. No result is shown.';
+
+  const page = await loadMediaLensPage({ href: LIVE_HREF, analyze: async () => page.jsonResponse(graph) });
+  try {
+    await openConsentWithEnter(page);
+    await page.submitConsent();
+    await page.waitFor(() => page.byId('results').hidden === false);
+    assert.equal(page.byId('result-title').textContent, STOPPED_ANALYSIS_TITLE);
+    assert.equal(page.byId('result-overview').textContent, `${stopMessage} ${unknownNote}`);
+    assert.equal(page.announcements().at(-1), `${STOPPED_ANALYSIS_TITLE}. ${unknownNote}`);
+    assert.equal(page.byId('result-limits').textContent, 'Experimental Jev-only preview. No result or score is shown for this page.');
+    const texts = [...page.byId('results').descendants()].map((el) => `${el._text} ${el.innerHTML}`).join('\n');
+    for (const text of [texts, page.announcements().join('\n')]) {
+      assert.doesNotMatch(text, /No analysis was run|already sent|Analysis complete/);
+    }
+    assert.match(page.byId('language-list').innerHTML, /stopped before completion, so no language observations are shown/);
+    assert.match(page.byId('claims-list').innerHTML, /stopped before completion, so no claims are listed/);
+    assert.match(page.byId('source-context-note').textContent, /stopped before completion/);
+  } finally {
+    page.restore();
+  }
+
+  // Either record is enough on its own; a confirmed send outranks an unknown one.
+  const variant = (change) => {
+    const copy = structuredClone(graph);
+    change(copy);
+    return overviewState(copy, 'Language').detail;
+  };
+  assert.equal(variant((g) => (g.engine.jev.calls = 0)), 'Stopped before completion');
+  assert.equal(variant((g) => (g.privacy.external_processing = [])), 'Stopped before completion');
+  assert.equal(
+    variant((g) => {
+      g.engine.jev.calls = 0;
+      g.privacy.external_processing[0].occurred = false;
+    }),
+    NO_ANALYSIS_TITLE
+  );
+  assert.equal(
+    variant((g) => {
+      g.engine.jev.mode = 'disabled';
+      g.privacy.external_processing = [];
+    }),
+    NO_ANALYSIS_TITLE,
+    'a missing count without a live Jev run is not evidence of processing'
+  );
+
+  const confirmed = structuredClone(graph);
+  confirmed.privacy.external_processing.push({ recipient: 'other', data_sent: 'spans', occurred: true });
+  const second = await loadMediaLensPage({ href: LIVE_HREF, analyze: async () => second.jsonResponse(confirmed) });
+  try {
+    await openConsentWithEnter(second);
+    await second.submitConsent();
+    await second.waitFor(() => second.byId('results').hidden === false);
+    assert.match(second.byId('result-overview').textContent, /were already sent to TypeSafe AI’s Jev service/);
   } finally {
     second.restore();
   }

@@ -8,7 +8,10 @@
 // together pass the stop (#139, #150). Month rollover never writes, so a
 // process that rolls first cannot wipe a peer's spend (#188). Reservations
 // still open when the month turns stay charged to the new month, because
-// their provider calls may run after midnight.
+// their provider calls may run after midnight. inFlightCalls counts every open
+// reservation; carriedCalls is the part opened in the previous month, which
+// does not carry a second time. Calls whose outcome is unknown (a hang or a
+// crash) stay open, so at a month turn they are charged to both months.
 
 import {
   DEFAULT_TYPESAFE_BUDGET_STORE_FILE,
@@ -44,9 +47,16 @@ function previousMonthKey(month) {
   return mon === 1 ? `${year - 1}-12` : `${year}-${String(mon - 1).padStart(2, '0')}`;
 }
 
-function withInFlight(record, inFlightCalls) {
-  const { inFlightCalls: _drop, ...rest } = record;
-  return inFlightCalls > 0 ? { ...rest, inFlightCalls } : rest;
+function withOpen(record, { own, carried }) {
+  const { inFlightCalls: _open, carriedCalls: _carried, ...rest } = record;
+  if (own + carried > 0) rest.inFlightCalls = own + carried;
+  if (carried > 0) rest.carriedCalls = carried;
+  return rest;
+}
+
+function openCalls(record) {
+  const carried = record.carriedCalls || 0;
+  return { own: (record.inFlightCalls || 0) - carried, carried };
 }
 
 function requireFinite(name, value, { min, exclusiveMin = false }) {
@@ -87,13 +97,13 @@ export function createTypesafeBudget({
     return utcMonthKey(ms);
   }
 
-  // Only the previous month carries its open reservations: an analysis
+  // Only reservations opened in the previous month carry: an analysis
   // outlives its timeout by seconds, and a crashed worker's unsettled
   // reservation must not consume every later month.
   function monthBase(record, activeMonth) {
     if (record && record.month === activeMonth) return record;
-    const carry = record && record.month === previousMonthKey(activeMonth) ? record.inFlightCalls || 0 : 0;
-    return withInFlight({ ...emptyRecord(activeMonth), calls: carry, estimatedTokens: carry * estimatedTokensPerCall }, carry);
+    const carried = record && record.month === previousMonthKey(activeMonth) ? openCalls(record).own : 0;
+    return withOpen({ ...emptyRecord(activeMonth), calls: carried, estimatedTokens: carried * estimatedTokensPerCall }, { own: 0, carried });
   }
 
   const reservations = new WeakMap();
@@ -110,14 +120,16 @@ export function createTypesafeBudget({
     const base = monthBase(record, activeMonth);
     if (storeUnavailable) {
       if (view.month !== activeMonth) view = monthBase(view, activeMonth);
-      view = withInFlight(
+      const seen = openCalls(view);
+      const stored = openCalls(base);
+      view = withOpen(
         {
           ...view,
           calls: Math.max(view.calls, base.calls),
           estimatedTokens: Math.max(view.estimatedTokens, base.estimatedTokens),
           warnEmitted: view.warnEmitted || base.warnEmitted
         },
-        Math.max(view.inFlightCalls || 0, base.inFlightCalls || 0)
+        { own: Math.max(seen.own, stored.own), carried: Math.max(seen.carried, stored.carried) }
       );
       return;
     }
@@ -279,15 +291,16 @@ export function createTypesafeBudget({
           if (estimatedUsdForCallCount(base.calls) >= stopUsd) return { next: null, reason: 'budget_stopped', month };
           if (estimatedUsdForCallCount(base.calls + minCalls) > stopUsd) return { next: null, reason: 'would_exceed', month };
           const reserved = largestReservation(base.calls, minCalls, maxCalls);
+          const open = openCalls(base);
           return {
-            next: withInFlight(
+            next: withOpen(
               {
                 ...base,
                 month,
                 calls: base.calls + reserved,
                 estimatedTokens: base.estimatedTokens + reserved * tokensPerCall
               },
-              (base.inFlightCalls || 0) + reserved
+              { own: open.own + reserved, carried: open.carried }
             ),
             reason: null,
             month,
@@ -306,11 +319,15 @@ export function createTypesafeBudget({
       return { admitted: true, reservation, reservedCalls: outcome.reserved, month: outcome.month };
     },
 
-    settleReservation(reservation, actualCalls) {
+    // callsUnknown: the caller cannot say how many calls ran or whether they
+    // have ended. actualCalls is charged, and stays open so that it also
+    // counts toward the next month if the month turns.
+    settleReservation(reservation, actualCalls, { callsUnknown = false } = {}) {
       const held = reservation !== null && typeof reservation === 'object' ? reservations.get(reservation) : undefined;
       if (!held) throw new TypeError('typesafe budget settleReservation requires a reservation issued by this budget');
       if (held.settled) throw new TypeError('typesafe budget reservation was already settled');
       requireCount('settleReservation actualCalls', actualCalls);
+      if (typeof callsUnknown !== 'boolean') throw new TypeError('typesafe budget settleReservation callsUnknown must be a boolean');
       held.settled = true;
       const delta = actualCalls - held.reservedCalls;
       // The reservation is released only where it is still counted: in its
@@ -318,12 +335,14 @@ export function createTypesafeBudget({
       // reservation, a missing store) the actual calls are charged in full.
       const step = (base, month) => {
         if (held.month > month) throw new ClockRegression();
-        const open = base.inFlightCalls || 0;
-        const counted = held.month === month || held.month === previousMonthKey(month) ? Math.min(held.reservedCalls, open) : 0;
+        const open = openCalls(base);
+        const bucket = held.month === month ? 'own' : held.month === previousMonthKey(month) ? 'carried' : null;
+        const counted = bucket ? Math.min(held.reservedCalls, open[bucket]) : 0;
         if (counted === 0 && actualCalls === 0) return { next: null, shouldWarn: false };
         const calls = base.calls - counted + actualCalls;
         const estimatedTokens = Math.max(0, base.estimatedTokens + (actualCalls - counted) * held.tokensPerCall);
-        const { record, shouldWarn } = withWarn(base, withInFlight({ ...base, month, calls, estimatedTokens }, open - counted));
+        const stillOpen = bucket ? { ...open, [bucket]: open[bucket] - counted + (callsUnknown ? actualCalls : 0) } : open;
+        const { record, shouldWarn } = withWarn(base, withOpen({ ...base, month, calls, estimatedTokens }, stillOpen));
         return { next: record, shouldWarn };
       };
       if (!storeUnavailable) {

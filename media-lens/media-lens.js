@@ -29,7 +29,11 @@ const NO_ANALYSIS_ANNOUNCEMENT = 'No analysis was run.';
 const STOPPED_ANALYSIS_TITLE = 'Analysis stopped before completion';
 const STOPPED_ANALYSIS_SENT_NOTE =
   'Prepared public spans from this page were already sent to TypeSafe AI’s Jev service. No result is shown.';
-const STOPPED_ANALYSIS_ANNOUNCEMENT = `${STOPPED_ANALYSIS_TITLE}. ${STOPPED_ANALYSIS_SENT_NOTE}`;
+// When Jev never reported before the timeout, the worker records
+// engine.jev.calls null and occurred "unknown": say neither that spans were
+// sent nor that nothing ran.
+const STOPPED_ANALYSIS_UNKNOWN_NOTE =
+  'Prepared public spans from this page may have been sent to TypeSafe AI’s Jev service. Media Lens could not confirm whether they were. No result is shown.';
 const RATE_LIMITED_HOST_MESSAGE = 'Media Lens has reached its per-minute limit for this site. Wait a minute and try again.';
 const COVERAGE_NOT_CHECKED_DETAIL = 'Other coverage not checked';
 const LOADING_STAGES = [
@@ -715,12 +719,22 @@ function externalProcessingOccurred(graph) {
   return Array.isArray(entries) && entries.some((entry) => entry && entry.occurred === true);
 }
 
-// Copy for a graph with no spans, observations, or claims. "stopped" means
-// the analysis began and sent spans, then ended without a result.
+function externalProcessingUnknown(graph) {
+  const jev = graph?.engine?.jev;
+  if (jev?.mode === 'live' && jev.calls === null) return true;
+  const entries = graph?.privacy?.external_processing;
+  return Array.isArray(entries) && entries.some((entry) => entry && entry.occurred === 'unknown');
+}
+
+// Copy for a graph with no spans, observations, or claims. A stoppedNote
+// means the analysis began, then ended without a result; the note says
+// whether spans were sent, or that this is unknown.
 function noAnalysisCopy(graph) {
-  if (externalProcessingOccurred(graph)) {
+  const occurred = externalProcessingOccurred(graph);
+  if (occurred || externalProcessingUnknown(graph)) {
+    const stoppedNote = occurred ? STOPPED_ANALYSIS_SENT_NOTE : STOPPED_ANALYSIS_UNKNOWN_NOTE;
     return {
-      stopped: true,
+      stoppedNote,
       title: STOPPED_ANALYSIS_TITLE,
       detail: 'Stopped before completion',
       languageEmpty: 'The analysis stopped before completion, so no language observations are shown.',
@@ -728,11 +742,11 @@ function noAnalysisCopy(graph) {
       sourceNote:
         'The analysis stopped before completion, so byline, publish time, and canonical-link checks are not shown. The domain comes from the URL.',
       limits: 'Experimental Jev-only preview. No result or score is shown for this page.',
-      announcement: STOPPED_ANALYSIS_ANNOUNCEMENT
+      announcement: `${STOPPED_ANALYSIS_TITLE}. ${stoppedNote}`
     };
   }
   return {
-    stopped: false,
+    stoppedNote: null,
     title: NO_ANALYSIS_TITLE,
     detail: NO_ANALYSIS_TITLE,
     languageEmpty: 'No analysis was run, so no language observations are shown.',
@@ -1369,7 +1383,7 @@ function renderMasthead(graph, { fixture, noAnalysis }) {
     const meta = [host ? `${label}: ${host}` : '', artifact.title ? `Page title: ${artifact.title}` : ''].filter(Boolean);
     const reason = primary?.message || 'The service did not return a reason.';
     setText('result-title', copy.title);
-    setText('result-overview', copy.stopped ? `${reason} ${STOPPED_ANALYSIS_SENT_NOTE}` : reason);
+    setText('result-overview', copy.stoppedNote ? `${reason} ${copy.stoppedNote}` : reason);
     setText('result-meta', meta.join(' · '));
   } else {
     setText('result-title', artifact.title || 'Untitled public article');

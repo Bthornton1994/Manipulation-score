@@ -5,9 +5,10 @@
  * share one locked store file. Each runs up to ANALYSES_PER_WORKER live
  * analyses of SPANS calls. The explorer interleaves: admission, normal and
  * cap-reached completion, a timeout whose adapter reports late (inside the
- * settle grace), a timeout whose adapter never reports, a second settle of a
- * spent reservation, a month roll between calls or during an admission
- * check, and one transient store read failure and one write failure.
+ * settle grace), a timeout whose adapter never reports, those unreported calls
+ * running only after midnight, a second settle of a spent reservation, a month
+ * roll between calls or during an admission check, and one transient store read
+ * failure and one write failure.
  *
  * Proves, for these bounds, on every reachable state:
  *   B1 calls billed against a month never exceed stopCalls;
@@ -21,6 +22,9 @@
  *   B4 a worker that saw a store fault admits nothing afterwards;
  *   B5 a second settle throws TypeError and changes nothing; no counter is
  *      negative.
+ *
+ * Hung calls that run after midnight are billed to both months here, since
+ * nobody can tell which month the provider billed: an upper bound.
  *
  * Does not prove: that analyze() reserves before calling Jev and settles in
  * finally (poteto-lint no-split-typesafe-budget and the analyze tests do), a
@@ -233,7 +237,7 @@ function realDriver(budget) {
       return r.admitted ? { admitted: true, token: r.reservation, month: r.month } : r;
     },
     finish(token, { kind, actual }) {
-      budget.settleReservation(token, kind === 'hang' ? SPANS : actual);
+      budget.settleReservation(token, kind === 'hang' ? SPANS : actual, { callsUnknown: kind === 'hang' });
     },
     doubleSettle(token) {
       try {
@@ -284,7 +288,7 @@ function newWorld(system) {
     };
     fs.io.actor = name;
     const driver = system.build({ io: fs.io, now });
-    return { name, clock, driver, phase: 'IDLE', starts: 0, token: null, month: null, settled: false, doubleTried: false, tainted: false, history: [] };
+    return { name, clock, driver, phase: 'IDLE', starts: 0, token: null, month: null, settled: false, doubleTried: false, tainted: false, hungInSept: 0, history: [] };
   });
   fs.takeFired();
   const billed = {};
@@ -303,6 +307,7 @@ function newWorld(system) {
         }
         if (w.settled && !w.doubleTried && w.driver.doubleSettle) list.push({ type: 'double_settle', i });
         if (w.clock.ms === SEPT) list.push({ type: 'roll', i });
+        if (w.clock.ms === OCT && w.hungInSept > 0) list.push({ type: 'hung_calls_run', i });
       });
       if (!faultsUsed.read) list.push({ type: 'fail_read' });
       if (!faultsUsed.write) list.push({ type: 'fail_write' });
@@ -346,6 +351,7 @@ function newWorld(system) {
         step.refundLimit = SPANS - actual;
         step.settleMonth = execMonth;
         w.driver.finish(w.token, { kind: action.type, actual });
+        if (action.type === 'hang' && w.clock.ms === SEPT) w.hungInSept += SPANS;
         w.phase = 'DONE';
         w.settled = true;
         step.outcome = action.type === 'complete' ? (actual === SPANS ? 'complete_full' : 'complete_partial') : action.type;
@@ -354,6 +360,9 @@ function newWorld(system) {
         w.doubleTried = true;
         step.doubleSettle = w.driver.doubleSettle(w.token);
         step.outcome = step.doubleSettle === 'rejected' ? 'double_settle_rejected' : 'double_settle_accepted';
+      } else if (action.type === 'hung_calls_run') {
+        billed['2026-10'] = (billed['2026-10'] || 0) + w.hungInSept;
+        w.hungInSept = 0;
       } else if (action.type === 'roll') {
         w.clock.ms = OCT;
       } else if (action.type === 'fail_read') {
@@ -377,7 +386,7 @@ function newWorld(system) {
         durable: fs.durable(),
         billed,
         faultsUsed,
-        workers: workers.map((w) => [w.clock.ms, w.phase, w.starts, w.month, w.settled, w.doubleTried, w.tainted, w.history.join('|'), w.driver.signature()])
+        workers: workers.map((w) => [w.clock.ms, w.phase, w.starts, w.month, w.settled, w.doubleTried, w.tainted, w.hungInSept, w.history.join('|'), w.driver.signature()])
       });
     }
   };
@@ -393,7 +402,7 @@ export function checkStep(system, step) {
     }
     const durable = after.effective[month] || 0;
     if (durable < calls) {
-      const timeout = action.type === 'late' || action.type === 'hang';
+      const timeout = action.type === 'late' || action.type === 'hang' || action.type === 'hung_calls_run';
       found.push({
         invariant: 'B2_DURABLE_COVERS_BILLED',
         bug: system.baseline && timeout ? 'timeout_billing_loss' : null,

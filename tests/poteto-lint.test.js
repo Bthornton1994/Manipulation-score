@@ -282,6 +282,44 @@ test('no-split-typesafe-budget resists analyzeSpans aliasing and conditions nest
   }
 });
 
+test('no-split-typesafe-budget resists variable keys, object aliases and unbraced guards', () => {
+  const reserveHead = "  if (jevAdapter.mode === 'live' && typesafeBudget) {";
+  const settleCall = 'const settlement = typesafeBudget.settleReservation(';
+  const bypasses = {
+    variableKeyJev: `${realAnalyze()}\nconst k = 'analyze' + 'Spans';\njevAdapter[k](spans);\n`,
+    optionalVariableKeyJev: `${realAnalyze()}\njevAdapter?.[k](spans);\n`,
+    variableKeyBudget: `${realAnalyze()}\ntypesafeBudget[k](1);\n`,
+    adapterAlias: `${realAnalyze()}\nconst a = jevAdapter;\na[k](spans);\n`,
+    adapterInObject: `${realAnalyze()}\nconst box = { a: jevAdapter };\n`,
+    adapterShorthand: `${realAnalyze()}\nconst box = { jevAdapter };\n`,
+    adapterPassedAway: `${realAnalyze()}\nsendAll(jevAdapter, spans);\n`,
+    budgetAlias: `${realAnalyze()}\nconst b = typesafeBudget;\n`,
+    budgetPassedAway: `${realAnalyze()}\nspend(typesafeBudget);\n`,
+    escapedName: `${realAnalyze()}\nother.analyzeSpan\\u0073(spans);\n`,
+    unbracedReserveGuard: mutateAnalyze(reserveHead, `  if (config.meter)\n${reserveHead}`),
+    unbracedSettleGuard: mutateAnalyze(settleCall, 'if (config.meter) typesafeBudget.settleReservation('),
+    unbracedSettleParent: mutateAnalyze('    if (reservation) {\n      const settlement', '    if (config.meter)\n    if (reservation) {\n      const settlement'),
+    shortCircuitSettle: mutateAnalyze(settleCall, 'const settlement = config.meter && typesafeBudget.settleReservation('),
+    ternarySettle: mutateAnalyze(settleCall, 'const settlement = !config.meter ? null : typesafeBudget.settleReservation('),
+    unassignedReservation: mutateAnalyze('    reservation = admission;\n', ''),
+    clearedReservation: mutateAnalyze('    reservation = admission;\n  }', '    reservation = admission;\n  }\n  reservation = null;'),
+    unbracedTryGuard: mutateAnalyze('  try {\n    const pipelinePromise', '  if (config.meter)\n  try {\n    const pipelinePromise')
+  };
+  for (const [name, src] of Object.entries(bypasses)) {
+    assert.notEqual(src, realAnalyze(), name);
+    const problems = budgetProblems(src);
+    assert.ok(problems.length > 0, `${name} was not flagged`);
+    assert.ok(problems.every((p) => p.rule === 'no-split-typesafe-budget'), name);
+  }
+});
+
+test('server.js may not call Jev itself or reach the budget or adapter through a computed key', () => {
+  const server = readFileSync(join(ROOT, SERVER), 'utf8');
+  for (const line of ['jevAdapter.analyzeSpans(spans);', 'typesafeBudget[k](1);', 'jevAdapter?.[k](spans);', 'const { analyzeSpans } = jevAdapter;']) {
+    assert.ok(lintSplitTypesafeBudget(SERVER, `${server}\n${line}\n`).length > 0, line);
+  }
+});
+
 test('budget API names inside comments and plain strings do not trip no-split-typesafe-budget in server.js', () => {
   const src = "// recordCalls() and wouldExceed() are gone\nconst s = 'typesafeBudget.reserveCalls(2)';\n";
   assert.deepEqual(lintSplitTypesafeBudget(SERVER, src), []);

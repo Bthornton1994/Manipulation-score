@@ -291,7 +291,7 @@ export async function analyze({
     if (pipelineTimedOut()) return TIMED_OUT;
 
     if (jevAdapter.mode === 'live' && (jevResult.capReached || jevResult.calls > maxJevCalls)) {
-      const budgetCutRetries = reservation && jevResult.calls < maxJevCalls && reservation.reservedCalls < spansForJev.length * JEV_MAX_RETRY_ATTEMPTS;
+      const budgetCutRetries = reservation && jevResult.calls <= maxJevCalls && reservation.reservedCalls < spansForJev.length * JEV_MAX_RETRY_ATTEMPTS;
       return buildAbstentionOnlyGraph({
         prepared,
         reason: 'engine_unavailable',

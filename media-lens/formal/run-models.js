@@ -120,6 +120,7 @@ export async function runBudgetModel({ log = console.log } = {}) {
   for (const v of result.violations) {
     failures.push(`typesafe budget violates ${v.invariant}: ${v.detail}; trace: ${v.trace.join(' -> ')}`);
   }
+  log(`  unexplored=${result.unexplored} (states first reached at step ${budgetModel.MAX_DEPTH}, not expanded)`);
   for (const c of REQUIRED_BUDGET_COVERAGE) {
     if (!result.coverage.includes(c)) failures.push(`typesafe budget exploration never reached "${c}"; widen the bounds so the pass is not vacuous`);
   }
@@ -137,6 +138,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     for (const f of failures) console.error(`  - ${f}`);
     process.exit(1);
   }
-  console.log('\nverify:models PASS: baseline bugs reproduced; controller holds I1-I5 and typesafe budget holds B1-B5 on every reachable state of these bounded models');
+  console.log('\nverify:models PASS: baseline bugs reproduced; controller holds I1-I5 on every reachable state of its bounded model; typesafe budget holds B1-B5 on every state within ' + budgetModel.MAX_DEPTH + ' steps of its bounded model');
   console.log('scope: controller and budget only; server ordering is enforced by runWithFetchSlot, the preparePayload slot guard, poteto-lint and the loopback HTTP tests; analyze reserve/settle ordering by poteto-lint no-split-typesafe-budget and the analyze tests');
 }

@@ -325,6 +325,13 @@ test('no-split-typesafe-budget resists a guarded reserve in the helper and repea
     shortCircuitReserve: mutateAnalyze(reserve, '    const admission = spanCount < 5 || typesafeBudget.reserveCalls('),
     unbracedReserve: mutateAnalyze(reserve, '    let admission;\n    if (spanCount > 5) admission = typesafeBudget.reserveCalls('),
     catchAdmits: mutateAnalyze("} catch {\n    return { admitted: false, reason: 'store_unavailable' };", `} catch {\n    return ${free};`),
+    catchReturnsVariable: mutateAnalyze("} catch {\n    return { admitted: false, reason: 'store_unavailable' };", '} catch {\n    return freePass;'),
+    catchShorthand: mutateAnalyze("} catch {\n    return { admitted: false, reason: 'store_unavailable' };", '} catch {\n    const admitted = true;\n    return { admitted, reservation: {}, reservedCalls: 999 };'),
+    spreadRefusal: mutateAnalyze(reserve, `    if (spanCount < 5) return { admitted: false, ...freePass };\n${reserve}`),
+    spreadReason: mutateAnalyze(reserve, `    if (spanCount < 5) return { admitted: false, reason: 'x', ...freePass };\n${reserve}`),
+    returnAfterReserve: mutateAnalyze('      return admission;\n', '      return freePass;\n'),
+    reserveNothing: mutateAnalyze('typesafeBudget.reserveCalls(spanCount,', 'typesafeBudget.reserveCalls(0,'),
+    uncappedAttempts: mutateAnalyze('maxAttempts: reservation ? reservation.reservedCalls : undefined', 'maxAttempts: undefined'),
     pipelineTwice: mutateAnalyze(run, `await runPipeline();\n    ${run}`),
     pipelineLoop: mutateAnalyze(run, `let pipelinePromise;\n    for (const _ of [1, 2]) pipelinePromise = runPipeline();`),
     providerLoop: mutateAnalyze(send, `let jevResult;\n    for (const _ of [1, 2]) jevResult = await jevAdapter.analyzeSpans(`)

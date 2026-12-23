@@ -117,14 +117,29 @@ export function createTypesafeBudget({
   // Within a month, finished calls (all calls minus open ones) never fall,
   // whatever peers reserve, refund or settle. A store that vanished or shows
   // fewer was lost or rolled back, so its headroom cannot be trusted.
+  // Peers release only their own open calls, so this process's own must also
+  // still be there: opened this month, or carried from the previous one.
+  // Another worker's lost open calls are visible only to that worker.
   let lastStored = null;
+  const ownOpen = new Map();
+  const finishedCalls = (record) => record.calls - (record.inFlightCalls || 0);
+  function noteStored(record) {
+    if (record) lastStored = { month: record.month, finished: finishedCalls(record) };
+  }
   function requireContinuity(record) {
-    const finished = record ? record.calls - (record.inFlightCalls || 0) : 0;
     if (lastStored) {
-      const lost = !record || record.month < lastStored.month || (record.month === lastStored.month && finished < lastStored.finished);
+      const lost =
+        !record ||
+        record.month < lastStored.month ||
+        (record.month === lastStored.month && finishedCalls(record) < lastStored.finished) ||
+        openCalls(record).own < (ownOpen.get(record.month) || 0) ||
+        openCalls(record).carried < (ownOpen.get(previousMonthKey(record.month)) || 0);
       if (lost) throw new Error('typesafe budget store was lost or rolled back');
     }
-    if (record) lastStored = { month: record.month, finished };
+    noteStored(record);
+  }
+  function addOwnOpen(month, calls) {
+    ownOpen.set(month, (ownOpen.get(month) || 0) + calls);
   }
 
   function adoptRead(record, activeMonth) {
@@ -244,7 +259,7 @@ export function createTypesafeBudget({
       },
       io
     );
-    if (out.next) requireContinuity(written);
+    if (out.next) noteStored(written);
     const record = out.next ? written : baseSeen;
     adoptRead(record, activeMonth);
     return { ...out, record };
@@ -331,6 +346,7 @@ export function createTypesafeBudget({
       }
       clockBehind = false;
       if (outcome.reason) return { admitted: false, reason: outcome.reason };
+      addOwnOpen(outcome.month, outcome.reserved);
       const reservation = Object.freeze({});
       reservations.set(reservation, { month: outcome.month, reservedCalls: outcome.reserved, tokensPerCall, settled: false });
       return { admitted: true, reservation, reservedCalls: outcome.reserved, month: outcome.month };
@@ -365,6 +381,7 @@ export function createTypesafeBudget({
       if (!storeUnavailable) {
         try {
           const out = commit(step);
+          addOwnOpen(held.month, (callsUnknown ? actualCalls : 0) - held.reservedCalls);
           return buildRecordResult(out.record, { recordedCalls: actualCalls, shouldWarn: out.shouldWarn });
         } catch (err) {
           // A forgone refund is conservative; an unwritten overage is not.

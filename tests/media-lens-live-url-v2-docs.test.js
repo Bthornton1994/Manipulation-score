@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, readFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { access, readFile, writeFile } from 'node:fs/promises';
 import {
   PAGES_FORBIDDEN_NAMES,
   buildPagesSite,
@@ -228,9 +229,30 @@ test('frontend deployment budget checks mirror the budget store schema and lock 
   assert.match(flat, /A failed budget write also fails closed after this release\./);
   assert.match(flat, /the lock cannot be created, the lock wait times out, the directory is not writable, or the disk is full/);
   assert.match(flat, /until an operator repairs the record and restarts the worker/);
-  assert.match(flat, /stops live Jev, and does not rewrite the file, when the file disappears while it runs or is replaced by an older copy/);
+  assert.match(flat, /stops live Jev, and does not rewrite the file, when the file disappears while it runs or is replaced by an older copy with fewer finished calls, or without that worker's own open calls/);
+  assert.match(flat, /Calls made after that copy are not in it/);
+  assert.match(flat, /A missing file is acceptable only on a first deployment/);
   assert.match(flat, /starts the month at zero if there is none/);
   assert.doesNotMatch(flat, /never lower the worker's in-memory counts/);
+  const check = /node -e '\n([\s\S]*?)' "\$BUDGET"/.exec(doc)[1];
+  const dir = await mkdtemp(join(tmpdir(), 'budget-doc-check-'));
+  const good = { version: 1, month: '2026-12', calls: 9, estimatedTokens: 1, warnEmitted: false };
+  for (const [index, record] of [
+    good,
+    { ...good, inFlightCalls: 4, carriedCalls: 2 },
+    { ...good, inFlightCalls: 10 },
+    { ...good, inFlightCalls: null },
+    { ...good, carriedCalls: 1 },
+    { ...good, month: '1950-01' },
+    { ...good, month: '2026-13' },
+    { ...good, calls: 1e20 },
+    { ...good, extra: 1 }
+  ].entries()) {
+    const file = join(dir, `${index}.json`);
+    await writeFile(file, JSON.stringify(record), 'utf8');
+    const printed = execFileSync(process.execPath, ['-e', check, file], { encoding: 'utf8' }).trim();
+    assert.equal(printed, sanitizeBudgetStoreRecord(record) ? 'budget-record-valid' : 'budget-record-INVALID', JSON.stringify(record));
+  }
   assert.match(doc, /k !== "inFlightCalls" && k !== "carriedCalls"/, 'the doc validity check must accept open-call fields');
   assert.doesNotMatch(flat, /spend is undercounted/);
   assert.doesNotMatch(flat, /give up and keep the calls in memory only/);

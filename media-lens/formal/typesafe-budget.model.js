@@ -10,7 +10,8 @@
  * roll between calls or during an admission check, and one transient store read
  * failure and one write failure.
  *
- * Proves, for these bounds, on every reachable state:
+ * Proves, for these bounds, on every state within MAX_DEPTH steps (longer
+ * runs are not explored; run-models logs how many states were left):
  *   B1 calls billed against a month never exceed stopCalls;
  *   B2 the durable record for a month is never below what was billed in it,
  *      where calls are billed to the month they ran in (a reservation made in
@@ -472,5 +473,5 @@ export function explore(system) {
     }
     frontier = next;
   }
-  return { states: seen.size, transitions, violations: [...violations.values()], coverage: [...coverage].sort() };
+  return { unexplored: frontier.length, states: seen.size, transitions, violations: [...violations.values()], coverage: [...coverage].sort() };
 }

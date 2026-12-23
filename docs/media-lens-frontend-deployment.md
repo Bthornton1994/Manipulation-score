@@ -135,13 +135,13 @@ addresses). Compare the hash on the host and record only `unchanged` or
    sudo -u "$WORKER_USER" node -e '
    const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
    const keys = Object.keys(r).filter((k) => k !== "inFlightCalls" && k !== "carriedCalls");
-   const open = r.inFlightCalls ?? 0, carried = r.carriedCalls ?? 0;
+   const count = (v) => Number.isSafeInteger(v) && v >= 0;
+   const open = r.inFlightCalls === undefined ? 0 : r.inFlightCalls;
+   const carried = r.carriedCalls === undefined ? 0 : r.carriedCalls;
    const ok = keys.sort().join(",") === "calls,estimatedTokens,month,version,warnEmitted" &&
-     Number.isInteger(open) && Number.isInteger(carried) &&
-     0 <= carried && carried <= open && open <= r.calls &&
-     r.version === 1 && /^\d{4}-(0[1-9]|1[0-2])$/.test(r.month) &&
-     Number.isInteger(r.calls) && r.calls >= 0 &&
-     Number.isInteger(r.estimatedTokens) && r.estimatedTokens >= 0 &&
+     count(open) && count(carried) && count(r.calls) && count(r.estimatedTokens) &&
+     carried <= open && open <= r.calls &&
+     r.version === 1 && /^(19[7-9]\d|[2-9]\d{3})-(0[1-9]|1[0-2])$/.test(r.month) &&
      typeof r.warnEmitted === "boolean";
    console.log(ok ? "budget-record-valid" : "budget-record-INVALID");' "$BUDGET"
    sudo ls -l "$BUDGET.lock" 2>/dev/null && echo LOCK-PRESENT
@@ -177,8 +177,9 @@ addresses). Compare the hash on the host and record only `unchanged` or
      ```
 
      Stop if it prints `DIR-NOT-WRITABLE-in-unit`.
-   - A missing file is acceptable when the directory is writable. The worker
-     creates it on the first recorded call.
+   - A missing file is acceptable only on a first deployment, when the
+     directory is writable; the worker creates it on the first recorded call.
+     Otherwise follow the recovery steps below.
    - If the file exists it must be readable and writable by the worker user and
      print `budget-record-valid`. This check mirrors
      `sanitizeBudgetStoreRecord` in `media-lens/worker/typesafe-budget-store.js`.
@@ -196,10 +197,16 @@ addresses). Compare the hash on the host and record only `unchanged` or
      reservation, no provider call was made. If it was the settlement, the
      file keeps the full reservation, so it is high rather than short.
    - The worker also stops live Jev, and does not rewrite the file, when the
-     file disappears while it runs or is replaced by an older copy. Put the
-     newest copy back before you restart: a restarted worker trusts the file
-     it finds, and starts the month at zero if there is none. If no copy
-     exists, keep the kill switch asserted and record it on Issue #118.
+     file disappears while it runs or is replaced by an older copy with fewer
+     finished calls, or without that worker's own open calls. A copy that is
+     missing only another worker's open calls is not detected.
+   - To recover from a lost or replaced file, assert the kill switch and stop
+     the worker. Restore the copy for the current UTC month with the highest
+     `calls`; the newest file by date may be a near-empty one that a
+     restarted worker just created. Calls made after that copy are not in it,
+     and a restarted worker trusts the file it finds, or starts the month at
+     zero if there is none. Keep the kill switch asserted until provider usage
+     has been checked or the UTC month ends, and record it on Issue #118.
    - `calls` counts reserved HTTP attempts, retries included. The
      `analyze_complete` audit field `jev_calls` counts spans sent, so the two
      need not match.

@@ -610,13 +610,14 @@ test('a real live Jev adapter retrying HTTP 500s near the stop never sends more 
   });
   await listen(server);
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const base = timeoutConfig(10000);
   let lastGraph = null;
-  const run = (stopUsd) => {
+  const run = (stopUsd, maxJevCallsPerAnalysis) => {
     const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 100000, stopUsd });
     const jevAdapter = createJevAdapter({ mode: 'live', baseUrl, apiKey: 'test-key', concurrency: 4 });
     return analyze({
       prepared,
-      config: timeoutConfig(10000),
+      config: maxJevCallsPerAnalysis ? { ...base, limits: { ...base.limits, maxJevCallsPerAnalysis } } : base,
       jevAdapter,
       newsjackAdapter: createNewsjackAdapter({ mode: 'disabled' }),
       typesafeBudget: budget,
@@ -640,6 +641,9 @@ test('a real live Jev adapter retrying HTTP 500s near the stop never sends more 
     assert.ok(provider.requests < spans * JEV_MAX_RETRY_ATTEMPTS, 'the cap, not the retry limit, stopped the retries');
     assert.equal(budget.getSnapshot().calls, provider.requests, 'every HTTP attempt is billed');
     assert.match(lastGraph.abstentions[0].message, /monthly budget did not cover the retries/);
+
+    await run(spans * JEV_MAX_RETRY_ATTEMPTS - 1, spans);
+    assert.match(lastGraph.abstentions[0].message, /monthly budget did not cover the retries/, 'the budget is named even when spans equal the call cap');
   } finally {
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
     server.close();
@@ -703,6 +707,35 @@ test('an older copy restored under a running worker stops spend and is not overw
     assert.equal(budget.reserveCalls(1).admitted, false);
     assert.equal(await readFile(storePath, 'utf8'), older);
   }
+});
+
+test('an older copy missing this worker\'s open calls stops spend even when finished calls match', async () => {
+  for (const callsUnknown of [true, false]) {
+    const storePath = await tempStore('media-lens-budget-open-lost-');
+    const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 100, stopUsd: 10, storePath, now: () => SEPT });
+    budget.recordCalls(1);
+    const older = await readFile(storePath, 'utf8');
+    const held = budget.reserveCalls(9);
+    if (callsUnknown) budget.settleReservation(held.reservation, 9, { callsUnknown });
+    await writeFile(storePath, older, 'utf8');
+    assert.equal(budget.reserveCalls(1).admitted, false);
+    assert.equal(budget.isStoreUnavailable(), true);
+    assert.equal(budget.getSnapshot().calls, 10);
+    assert.equal(await readFile(storePath, 'utf8'), older);
+  }
+});
+
+test('an older copy missing calls this worker carried over the month turn stops spend', async () => {
+  const storePath = await tempStore('media-lens-budget-carried-lost-');
+  let nowMs = SEPT;
+  const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 100, stopUsd: 10, storePath, now: () => nowMs });
+  const held = budget.reserveCalls(9);
+  budget.settleReservation(held.reservation, 9, { callsUnknown: true });
+  nowMs = OCT;
+  assert.equal(budget.getSnapshot().calls, 9);
+  await writeFile(storePath, JSON.stringify({ version: 1, month: '2026-10', calls: 0, estimatedTokens: 0, warnEmitted: false }), 'utf8');
+  assert.equal(budget.reserveCalls(1).admitted, false);
+  assert.equal(budget.isStoreUnavailable(), true);
 });
 
 test('a store from an earlier month restored after the month turned stops spend', async () => {

@@ -282,6 +282,13 @@ function startsStatement(code, index) {
 
 const lineStart = (code, index) => code.lastIndexOf('\n', index) + 1;
 
+// True for exactly `{ admitted: false, reason: ... }`: no spread, no third key.
+function isRefusal(code, open) {
+  if (code[open] !== '{') return false;
+  const fields = topLevelArgs(code, open, matchingClose(code, open));
+  return fields.length === 2 && /^\s*admitted\s*:\s*false\s*$/.test(fields[0].text) && /^\s*reason\s*:/.test(fields[1].text);
+}
+
 // True when the call at `index` is `const x = [await] <call>`, its own
 // statement directly in the block opened at `block`.
 function runsOnce(code, index, block) {
@@ -393,12 +400,18 @@ export function lintSplitTypesafeBudget(file, src, { isAnalyze = file === ANALYZ
     if (!reserveStatement || !startsStatement(code, reserveStatement.index) || (block !== helper.open && !inOwnTry)) {
       report(reserveAt, `\`${helper.name}\` must reserve with \`const admission = typesafeBudget.reserveCalls(...)\` as its own statement, directly in the helper or its try; any condition in front of it can skip the reservation.`);
     }
-    for (const m of code.slice(helper.open, reserveAt).matchAll(/\breturn\b(?!\s*\{\s*admitted\s*:\s*false\b)/g)) {
-      report(helper.open + m.index, `\`${helper.name}\` may only return \`{ admitted: false, ... }\` before it reserves.`);
+    const reserved = reserveStatement && /\bconst\s+([A-Za-z_$][\w$]*)/.exec(reserveStatement[0])[1];
+    for (const m of code.slice(helper.open, helper.close).matchAll(/\breturn\b\s*/g)) {
+      const at = helper.open + m.index;
+      const valueAt = at + m[0].length;
+      const returnsReserved = reserved && at > reserveAt && new RegExp(`^${escapeRe(reserved)}\\s*;`).test(code.slice(valueAt));
+      if (!returnsReserved && !isRefusal(code, valueAt)) {
+        report(at, `\`${helper.name}\` may return only \`{ admitted: false, reason: ... }\` or, after it reserves, the result of reserveCalls; anything else can admit without a reservation.`);
+      }
     }
-    for (const m of code.slice(helper.open, helper.close).matchAll(/\badmitted\s*:(?!\s*false\b)/g)) {
-      report(helper.open + m.index, `\`${helper.name}\` must not build an admitted result itself; only reserveCalls can admit.`);
-    }
+    const reserveArgsAt = code.indexOf('(', reserveAt);
+    const minCalls = topLevelArgs(code, reserveArgsAt, matchingClose(code, reserveArgsAt, '(', ')'))[0]?.text.trim() ?? '';
+    if (!/^[A-Za-z_$][\w$]*$/.test(minCalls)) report(reserveAt, 'reserveCalls must reserve the span count passed to the helper, not a fixed number.');
     if (uses.length !== 1) report(uses[1]?.index ?? helper.decl, `The reserve helper \`${helper.name}\` must be called exactly once, from analyze(); found ${uses.length} use(s).`);
   }
   trackedObjectRefsOnly(
@@ -430,6 +443,10 @@ export function lintSplitTypesafeBudget(file, src, { isAnalyze = file === ANALYZ
     report(siteAt, 'The block that reserves must be its own statement; an unbraced condition in front of it can skip the reservation.');
   }
   const jevAt = jevCalls[0].index;
+  const jevArgsAt = code.indexOf('(', jevAt);
+  if (!/\bmaxAttempts\s*:\s*reservation\s*\?\s*reservation\s*\.\s*reservedCalls\s*:\s*undefined\b/.test(code.slice(jevArgsAt, matchingClose(code, jevArgsAt, '(', ')')))) {
+    report(jevAt, 'jevAdapter.analyzeSpans must be capped with `maxAttempts: reservation ? reservation.reservedCalls : undefined`, or retries can spend past the reservation.');
+  }
   if (siteAt > jevAt) report(siteAt, 'reserveCalls must run before jevAdapter.analyzeSpans.');
 
   // The settle runs in the finally of a try in analyze() that starts after the

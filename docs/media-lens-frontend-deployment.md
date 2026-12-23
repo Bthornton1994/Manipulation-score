@@ -192,7 +192,7 @@ addresses). Compare the hash on the host and record only `unchanged` or
      lock wait times out, the directory is not writable, or the disk is full),
      it marks the budget unavailable. Every later live analysis then abstains
      before any provider call with the same copy, until an operator repairs
-     the cause and restarts the worker. If the failed write was the
+     the record and restarts the worker. If the failed write was the
      reservation, no provider call was made. If it was the settlement, the
      file keeps the full reservation, so it is high rather than short.
    - The worker also stops live Jev, and does not rewrite the file, when the

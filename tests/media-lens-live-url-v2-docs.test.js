@@ -228,7 +228,10 @@ test('frontend deployment budget checks mirror the budget store schema and lock 
   assert.match(flat, /A failed budget write also fails closed after this release\./);
   assert.match(flat, /the lock cannot be created, the lock wait times out, the directory is not writable, or the disk is full/);
   assert.match(flat, /until an operator repairs the record and restarts the worker/);
-  assert.match(flat, /Same-month counts read from the file never lower the worker's in-memory counts\./);
+  assert.match(flat, /stops live Jev, and does not rewrite the file, when the file disappears while it runs or is replaced by an older copy/);
+  assert.match(flat, /starts the month at zero if there is none/);
+  assert.doesNotMatch(flat, /never lower the worker's in-memory counts/);
+  assert.match(doc, /k !== "inFlightCalls" && k !== "carriedCalls"/, 'the doc validity check must accept open-call fields');
   assert.doesNotMatch(flat, /spend is undercounted/);
   assert.doesNotMatch(flat, /give up and keep the calls in memory only/);
   // Writability must be checked as the systemd unit sees it.

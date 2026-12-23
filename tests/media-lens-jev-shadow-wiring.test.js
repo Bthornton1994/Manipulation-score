@@ -592,3 +592,9 @@ test('enabled /analyze keeps the production body, logs provenance, and survives 
     server.close();
   }
 });
+
+test('an unknown production call count stays unknown in the shadow projection', () => {
+  assert.equal(projectGraphForShadow({ engine: { jev: { mode: 'live', calls: null } } }).jev.calls, null);
+  assert.equal(projectGraphForShadow({ engine: { jev: { mode: 'live', calls: 3 } } }).jev.calls, 3);
+  assert.equal(projectGraphForShadow({}).jev.calls, 0);
+});

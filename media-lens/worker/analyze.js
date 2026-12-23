@@ -291,10 +291,13 @@ export async function analyze({
     if (pipelineTimedOut()) return TIMED_OUT;
 
     if (jevAdapter.mode === 'live' && (jevResult.capReached || jevResult.calls > maxJevCalls)) {
+      const budgetCutRetries = reservation && jevResult.calls < maxJevCalls && liveJevAttempts >= reservation.reservedCalls;
       return buildAbstentionOnlyGraph({
         prepared,
         reason: 'engine_unavailable',
-        message: 'This analysis exceeded the configured Jev call cap, so no manipulation analysis or score was generated.',
+        message: budgetCutRetries
+          ? 'The remaining TypeSafe ESTIMATED monthly budget did not cover the retries this analysis needed, so no manipulation analysis or score was generated.'
+          : 'This analysis exceeded the configured Jev call cap, so no manipulation analysis or score was generated.',
         config,
         userAssertedPublic,
         consentAt,

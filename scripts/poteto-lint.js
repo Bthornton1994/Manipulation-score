@@ -189,7 +189,9 @@ export function lintFetchSlotScope(file, src) {
   }
 
   const decl = /\bfunction\s+preparePayload\s*\(/.exec(code);
-  if (decl) {
+  if (!decl) {
+    report(0, 'server.js has no `function preparePayload(` declaration, so this rule cannot check that the fetch claims its slot.');
+  } else {
     const bodyOpen = code.indexOf('{', matchingClose(code, code.indexOf('(', decl.index), '(', ')'));
     const body = code.slice(bodyOpen, matchingClose(code, bodyOpen) + 1);
     const claim = /\bclaimFetchSlot\s*\(\s*fetchSlot\s*,/.exec(body);
@@ -279,6 +281,13 @@ function startsStatement(code, index) {
 }
 
 const lineStart = (code, index) => code.lastIndexOf('\n', index) + 1;
+
+// True when the call at `index` is `const x = [await] <call>`, its own
+// statement directly in the block opened at `block`.
+function runsOnce(code, index, block) {
+  const statement = /\bconst\s+[A-Za-z_$][\w$]*\s*=\s*(?:await\s+)?$/.exec(code.slice(0, index));
+  return Boolean(statement) && startsStatement(code, statement.index) && enclosingBlock(code, index) === block;
+}
 
 function computedKeysOnly(code, report) {
   for (const m of code.matchAll(/\b(jevAdapter|typesafeBudget)\s*(?:\?\.\s*)?\[/g)) {
@@ -378,6 +387,18 @@ export function lintSplitTypesafeBudget(file, src, { isAnalyze = file === ANALYZ
   const helper = inAnalyze(reserveAt) ? null : innermostFunction(code, reserveAt);
   if (helper) {
     const uses = [...code.matchAll(new RegExp(`\\b${escapeRe(helper.name)}\\b`, 'g'))].filter((m) => m.index !== helper.nameAt);
+    const reserveStatement = /\bconst\s+[A-Za-z_$][\w$]*\s*=\s*typesafeBudget\s*$/.exec(code.slice(0, reserveAt));
+    const block = enclosingBlock(code, reserveAt);
+    const inOwnTry = /\btry\s*$/.test(code.slice(0, block)) && enclosingBlock(code, block) === helper.open;
+    if (!reserveStatement || !startsStatement(code, reserveStatement.index) || (block !== helper.open && !inOwnTry)) {
+      report(reserveAt, `\`${helper.name}\` must reserve with \`const admission = typesafeBudget.reserveCalls(...)\` as its own statement, directly in the helper or its try; any condition in front of it can skip the reservation.`);
+    }
+    for (const m of code.slice(helper.open, reserveAt).matchAll(/\breturn\b(?!\s*\{\s*admitted\s*:\s*false\b)/g)) {
+      report(helper.open + m.index, `\`${helper.name}\` may only return \`{ admitted: false, ... }\` before it reserves.`);
+    }
+    for (const m of code.slice(helper.open, helper.close).matchAll(/\badmitted\s*:(?!\s*false\b)/g)) {
+      report(helper.open + m.index, `\`${helper.name}\` must not build an admitted result itself; only reserveCalls can admit.`);
+    }
     if (uses.length !== 1) report(uses[1]?.index ?? helper.decl, `The reserve helper \`${helper.name}\` must be called exactly once, from analyze(); found ${uses.length} use(s).`);
   }
   trackedObjectRefsOnly(
@@ -435,6 +456,12 @@ export function lintSplitTypesafeBudget(file, src, { isAnalyze = file === ANALYZ
     if (runner && runner.name !== 'analyze') {
       const calls = [...code.matchAll(new RegExp(`\\b${escapeRe(runner.name)}\\b`, 'g'))].filter((m) => m.index !== runner.nameAt);
       if (calls.length === 0 || calls.some((m) => !inTry(m.index))) report(jevAt, `\`${runner.name}\` makes the provider call, so it may only be used inside the try whose finally settles.`);
+      if (calls.length > 1 || (calls.length === 1 && !runsOnce(code, calls[0].index, tryOpen))) {
+        report(calls[calls.length - 1].index, `\`${runner.name}\` makes the provider call, so it must run exactly once, as its own \`const x = ${runner.name}();\` statement directly in the try; a loop or second call spends past the reservation.`);
+      }
+      if (!runsOnce(code, code.lastIndexOf('jevAdapter', jevAt), runner.open)) {
+        report(jevAt, `jevAdapter.analyzeSpans must be its own statement directly in \`${runner.name}\`; a loop or condition around it breaks the reservation.`);
+      }
     } else if (!inTry(jevAt)) {
       report(jevAt, 'jevAdapter.analyzeSpans must run inside the try whose finally settles.');
     }

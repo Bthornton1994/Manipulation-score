@@ -192,7 +192,8 @@ for (const [name, jev, expected] of [
     assert.equal(validate(graph).valid, false);
 
     const prepared = { ...emptyPreparedArtifactStub({ inputMode: 'url' }), textLengthChars: 500 };
-    const result = await validateOrAbstain({ graph, prepared, config: loadConfig({}), consentAt: null });
+    const config = loadConfig({ MEDIA_LENS_MODE: 'live', MEDIA_LENS_ENABLE_LIVE: 'true', MEDIA_LENS_TYPESAFE_API_KEY: 'test-key' });
+    const result = await validateOrAbstain({ graph, prepared, config, consentAt: null });
 
     assert.deepEqual(validate(result).errors, []);
     assert.ok(result.abstentions.some((a) => a.reason === 'engine_failure'));
@@ -206,6 +207,13 @@ for (const [name, jev, expected] of [
     );
   });
 }
+
+test('H1: a fixture worker never reports live processing for a discarded graph', async () => {
+  const prepared = { ...emptyPreparedArtifactStub({ inputMode: 'fixture' }), textLengthChars: 500 };
+  const result = await validateOrAbstain({ graph: null, prepared, config: loadConfig({ MEDIA_LENS_MODE: 'fixture' }), consentAt: null });
+  assert.equal(result.engine.jev.calls, 0);
+  assert.deepEqual(result.privacy.external_processing, []);
+});
 
 // ---------------------------------------------------------------------------
 // H2: URL fetch timeout / size cap / SSRF guard, and per-analysis timeout.

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { openSync } from 'node:fs';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -610,6 +610,7 @@ test('a real live Jev adapter retrying HTTP 500s near the stop never sends more 
   });
   await listen(server);
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  let lastGraph = null;
   const run = (stopUsd) => {
     const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 100000, stopUsd });
     const jevAdapter = createJevAdapter({ mode: 'live', baseUrl, apiKey: 'test-key', concurrency: 4 });
@@ -621,7 +622,10 @@ test('a real live Jev adapter retrying HTTP 500s near the stop never sends more 
       typesafeBudget: budget,
       userAssertedPublic: true,
       consentAt: '2026-09-21T00:00:00.000Z'
-    }).then(() => budget);
+    }).then((graph) => {
+      lastGraph = graph;
+      return budget;
+    });
   };
   try {
     await run(100000);
@@ -635,6 +639,7 @@ test('a real live Jev adapter retrying HTTP 500s near the stop never sends more 
     assert.ok(provider.requests <= stop, `${provider.requests} HTTP requests past the ${stop}-call stop`);
     assert.ok(provider.requests < spans * JEV_MAX_RETRY_ATTEMPTS, 'the cap, not the retry limit, stopped the retries');
     assert.equal(budget.getSnapshot().calls, provider.requests, 'every HTTP attempt is billed');
+    assert.match(lastGraph.abstentions[0].message, /monthly budget did not cover the retries/);
   } finally {
     if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
     server.close();
@@ -666,6 +671,75 @@ test('two workers sharing one store and posting pasted text concurrently near th
     w2.close();
     provider.server.close();
   }
+});
+
+async function runningWorkerNearStop() {
+  const storePath = await tempStore('media-lens-budget-lost-');
+  const opts = { estimatedUsdPerCall: 1, warnUsd: 100, stopUsd: 10, storePath, now: () => SEPT };
+  const budget = createTypesafeBudget(opts);
+  budget.recordCalls(2);
+  const older = await readFile(storePath, 'utf8');
+  budget.recordCalls(8);
+  assert.equal(budget.isStopped(), true);
+  return { storePath, opts, budget, older };
+}
+
+test('a store that vanishes under a running worker stops spend instead of starting a new allowance', async () => {
+  const { storePath, budget } = await runningWorkerNearStop();
+  await rename(storePath, `${storePath}.moved`);
+  assert.deepEqual(budget.reserveCalls(1), { admitted: false, reason: 'store_unavailable' });
+  assert.equal(budget.isStoreUnavailable(), true);
+  assert.equal(budget.getSnapshot().calls, 10);
+  await assert.rejects(readFile(storePath, 'utf8'), { code: 'ENOENT' }, 'a lost store is not recreated');
+});
+
+test('an older copy restored under a running worker stops spend and is not overwritten', async () => {
+  for (const act of [(b) => b.reserveCalls(1), (b) => b.getSnapshot()]) {
+    const { storePath, budget, older } = await runningWorkerNearStop();
+    await writeFile(storePath, older, 'utf8');
+    act(budget);
+    assert.equal(budget.isStoreUnavailable(), true);
+    assert.equal(budget.getSnapshot().calls, 10);
+    assert.equal(budget.reserveCalls(1).admitted, false);
+    assert.equal(await readFile(storePath, 'utf8'), older);
+  }
+});
+
+test('a store from an earlier month restored after the month turned stops spend', async () => {
+  const storePath = await tempStore('media-lens-budget-old-month-');
+  let nowMs = SEPT;
+  const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 100, stopUsd: 10, storePath, now: () => nowMs });
+  budget.recordCalls(1);
+  const september = await readFile(storePath, 'utf8');
+  nowMs = OCT;
+  budget.recordCalls(10);
+  await writeFile(storePath, september, 'utf8');
+  assert.equal(budget.reserveCalls(1).admitted, false);
+  assert.equal(budget.isStoreUnavailable(), true);
+});
+
+test('peer refunds, unknown outcomes and month turns never look like a lost store', async () => {
+  const storePath = await tempStore('media-lens-budget-continuity-');
+  let nowMs = SEPT;
+  const opts = { estimatedUsdPerCall: 1, warnUsd: 100, stopUsd: 100, storePath, now: () => nowMs };
+  const a = createTypesafeBudget(opts);
+  const b = createTypesafeBudget(opts);
+  const heldA = a.reserveCalls(20);
+  const heldB = b.reserveCalls(30);
+  assert.equal(a.getSnapshot().calls, 50);
+  b.settleReservation(heldB.reservation, 0);
+  assert.equal(a.getSnapshot().calls, 20);
+  const unknownB = b.reserveCalls(5);
+  b.settleReservation(unknownB.reservation, 5, { callsUnknown: true });
+  assert.equal(a.getSnapshot().calls, 25);
+  nowMs = OCT;
+  assert.equal(a.getSnapshot().calls, 25);
+  assert.equal(a.wouldExceed(1), false);
+  a.settleReservation(heldA.reservation, 1);
+  assert.equal(b.getSnapshot().calls, 6);
+  assert.equal(b.reserveCalls(1).admitted, true);
+  assert.equal(a.isStoreUnavailable(), false);
+  assert.equal(b.isStoreUnavailable(), false);
 });
 
 test('a store dated after the clock fails closed and is never overwritten', async () => {

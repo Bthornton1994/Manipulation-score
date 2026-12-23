@@ -34,7 +34,7 @@ export const REQUESTS = Object.freeze([
   Object.freeze({ id: 'r3', host: 'blocked.example', authorized: false })
 ]);
 
-export const MAX_DEPTH = 9;
+export const MAX_DEPTH = 16;
 export const MAX_TICKS = 1;
 export const MAX_HALF_TICKS = 2;
 
@@ -346,5 +346,5 @@ export function explore(system) {
     }
     frontier = next;
   }
-  return { states: seen.size, transitions, violations: [...violations.values()], coverage: [...coverage].sort() };
+  return { complete: frontier.length === 0, states: seen.size, transitions, violations: [...violations.values()], coverage: [...coverage].sort() };
 }

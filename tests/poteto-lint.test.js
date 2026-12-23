@@ -313,6 +313,37 @@ test('no-split-typesafe-budget resists variable keys, object aliases and unbrace
   }
 });
 
+test('no-split-typesafe-budget resists a guarded reserve in the helper and repeated provider calls', () => {
+  const reserve = '    const admission = typesafeBudget.reserveCalls(';
+  const free = '{ admitted: true, reservation: {}, reservedCalls: 20 }';
+  const run = 'const pipelinePromise = runPipeline();';
+  const send = 'const jevResult = await jevAdapter.analyzeSpans(';
+  const bypasses = {
+    earlyReturn: mutateAnalyze(reserve, `    if (spanCount < 5) return ${free};\n${reserve}`),
+    earlyReturnVariable: mutateAnalyze(reserve, `    if (spanCount < 5) return freePass;\n${reserve}`),
+    ternaryReserve: mutateAnalyze(reserve, `    const admission = spanCount < 5 ? ${free} : typesafeBudget.reserveCalls(`),
+    shortCircuitReserve: mutateAnalyze(reserve, '    const admission = spanCount < 5 || typesafeBudget.reserveCalls('),
+    unbracedReserve: mutateAnalyze(reserve, '    let admission;\n    if (spanCount > 5) admission = typesafeBudget.reserveCalls('),
+    catchAdmits: mutateAnalyze("} catch {\n    return { admitted: false, reason: 'store_unavailable' };", `} catch {\n    return ${free};`),
+    pipelineTwice: mutateAnalyze(run, `await runPipeline();\n    ${run}`),
+    pipelineLoop: mutateAnalyze(run, `let pipelinePromise;\n    for (const _ of [1, 2]) pipelinePromise = runPipeline();`),
+    providerLoop: mutateAnalyze(send, `let jevResult;\n    for (const _ of [1, 2]) jevResult = await jevAdapter.analyzeSpans(`)
+  };
+  for (const [name, src] of Object.entries(bypasses)) {
+    const problems = budgetProblems(src);
+    assert.ok(problems.length > 0, `${name} was not flagged`);
+    assert.ok(problems.every((p) => p.rule === 'no-split-typesafe-budget'), name);
+  }
+});
+
+test('a preparePayload the slot rule cannot find is flagged', () => {
+  const server = readFileSync(join(ROOT, SERVER), 'utf8');
+  const decl = 'export async function preparePayload({ payload, config, fetchArticle, extractImpl';
+  assert.ok(server.includes(decl));
+  const renamed = server.replace('export async function preparePayload(', 'export const preparePayload = async function (');
+  assert.ok(lintFetchSlotScope(SERVER, renamed).length > 0);
+});
+
 test('server.js may not call Jev itself or reach the budget or adapter through a computed key', () => {
   const server = readFileSync(join(ROOT, SERVER), 'utf8');
   for (const line of ['jevAdapter.analyzeSpans(spans);', 'typesafeBudget[k](1);', 'jevAdapter?.[k](spans);', 'const { analyzeSpans } = jevAdapter;']) {

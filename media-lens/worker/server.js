@@ -254,7 +254,8 @@ const PREPARE_FAILURE_STATUS = { TOO_LARGE: 413, live_killed: 503 };
 
 // What a discarded graph says about spans already sent to live Jev. The graph
 // failed validation, so any count it cannot vouch for is unknown, never zero.
-function liveJevRecord(graph) {
+function liveJevRecord(graph, config) {
+  if (config.mode !== 'live') return {};
   const jev = graph?.engine?.jev;
   if (jev?.mode === 'fixture' || jev?.mode === 'disabled') return {};
   if (jev?.mode === 'live' && Number.isSafeInteger(jev.calls) && jev.calls >= 0) return { liveJevCalls: jev.calls };
@@ -280,7 +281,7 @@ export async function validateOrAbstain({ graph, prepared, config, consentAt }) 
     config,
     userAssertedPublic: true,
     consentAt,
-    ...liveJevRecord(graph)
+    ...liveJevRecord(graph, config)
   });
 }
 

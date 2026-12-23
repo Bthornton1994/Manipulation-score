@@ -114,6 +114,19 @@ export function createTypesafeBudget({
   let clockBehind = false;
   let view = emptyRecord(activeMonthKey());
 
+  // Within a month, finished calls (all calls minus open ones) never fall,
+  // whatever peers reserve, refund or settle. A store that vanished or shows
+  // fewer was lost or rolled back, so its headroom cannot be trusted.
+  let lastStored = null;
+  function requireContinuity(record) {
+    const finished = record ? record.calls - (record.inFlightCalls || 0) : 0;
+    if (lastStored) {
+      const lost = !record || record.month < lastStored.month || (record.month === lastStored.month && finished < lastStored.finished);
+      if (lost) throw new Error('typesafe budget store was lost or rolled back');
+    }
+    if (record) lastStored = { month: record.month, finished };
+  }
+
   function adoptRead(record, activeMonth) {
     if (record && record.month > activeMonth) throw new ClockRegression();
     if (view.month > activeMonth) throw new ClockRegression();
@@ -146,7 +159,9 @@ export function createTypesafeBudget({
         clockBehind = false;
         return;
       }
-      adoptRead(readBudgetStore(storePath, io), activeMonth);
+      const stored = readBudgetStore(storePath, io);
+      requireContinuity(stored);
+      adoptRead(stored, activeMonth);
       clockBehind = false;
     } catch (err) {
       if (err instanceof ClockRegression) clockBehind = true;
@@ -221,6 +236,7 @@ export function createTypesafeBudget({
     const written = mutateBudgetStore(
       storePath,
       (current) => {
+        requireContinuity(current);
         if (current && current.month > activeMonth) throw new ClockRegression();
         baseSeen = monthBase(current, activeMonth);
         out = step(baseSeen, activeMonth);
@@ -228,6 +244,7 @@ export function createTypesafeBudget({
       },
       io
     );
+    if (out.next) requireContinuity(written);
     const record = out.next ? written : baseSeen;
     adoptRead(record, activeMonth);
     return { ...out, record };
@@ -331,8 +348,8 @@ export function createTypesafeBudget({
       held.settled = true;
       const delta = actualCalls - held.reservedCalls;
       // The reservation is released only where it is still counted: in its
-      // own month or carried into the next. Anywhere else (an older
-      // reservation, a missing store) the actual calls are charged in full.
+      // own month or carried into the next. An older reservation has its
+      // actual calls charged in full.
       const step = (base, month) => {
         if (held.month > month) throw new ClockRegression();
         const open = openCalls(base);

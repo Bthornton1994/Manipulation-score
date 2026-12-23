@@ -134,8 +134,12 @@ addresses). Compare the hash on the host and record only `unchanged` or
    sudo cat "$BUDGET"                                  # counts only
    sudo -u "$WORKER_USER" node -e '
    const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-   const ok = Object.keys(r).sort().join(",") === "calls,estimatedTokens,month,version,warnEmitted" &&
-     r.version === 1 && /^\d{4}-\d{2}$/.test(r.month) &&
+   const keys = Object.keys(r).filter((k) => k !== "inFlightCalls" && k !== "carriedCalls");
+   const open = r.inFlightCalls ?? 0, carried = r.carriedCalls ?? 0;
+   const ok = keys.sort().join(",") === "calls,estimatedTokens,month,version,warnEmitted" &&
+     Number.isInteger(open) && Number.isInteger(carried) &&
+     0 <= carried && carried <= open && open <= r.calls &&
+     r.version === 1 && /^\d{4}-(0[1-9]|1[0-2])$/.test(r.month) &&
      Number.isInteger(r.calls) && r.calls >= 0 &&
      Number.isInteger(r.estimatedTokens) && r.estimatedTokens >= 0 &&
      typeof r.warnEmitted === "boolean";
@@ -186,14 +190,19 @@ addresses). Compare the hash on the host and record only `unchanged` or
    - A failed budget write also fails closed after this release. If the worker
      cannot write the record for any reason (the lock cannot be created, the
      lock wait times out, the directory is not writable, or the disk is full),
-     it keeps that analysis's calls in memory and marks the budget
-     unavailable. Every later live analysis then abstains before any provider
-     call with the same copy, until an operator repairs the record and
-     restarts the worker. Calls kept only in memory are lost at the restart,
-     so the file can be short by the calls of the analysis whose write failed.
-     That analysis's `analyze_complete` audit line normally shows its
-     `jev_calls`; record that number on Issue #118. Same-month counts read
-     from the file never lower the worker's in-memory counts.
+     it marks the budget unavailable. Every later live analysis then abstains
+     before any provider call with the same copy, until an operator repairs
+     the cause and restarts the worker. If the failed write was the
+     reservation, no provider call was made. If it was the settlement, the
+     file keeps the full reservation, so it is high rather than short.
+   - The worker also stops live Jev, and does not rewrite the file, when the
+     file disappears while it runs or is replaced by an older copy. Put the
+     newest copy back before you restart: a restarted worker trusts the file
+     it finds, and starts the month at zero if there is none. If no copy
+     exists, keep the kill switch asserted and record it on Issue #118.
+   - `calls` counts reserved HTTP attempts, retries included. The
+     `analyze_complete` audit field `jev_calls` counts spans sent, so the two
+     need not match.
    - `typesafe-budget.json.lock` should not exist while no analysis is
      running. A stale lock makes the next budget write spin for about 7.6 s
      (200 attempts) with the worker's event loop blocked, then fail, which

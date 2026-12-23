@@ -28,7 +28,10 @@
  *
  * Does not prove: that analyze() reserves before calling Jev and settles in
  * finally (poteto-lint no-split-typesafe-budget and the analyze tests do), a
- * stale lock left by a crashed process, fsync durability, or real provider
+ * reservation wider than SPANS (analyze() passes maxCalls to cover retries), a
+ * lost or rolled-back store, a store dated after the clock (all three are in
+ * tests/media-lens-typesafe-budget-atomic.test.js), a stale lock left by a
+ * crashed process, fsync durability, or real provider
  * billing. The baseline system is a hand-written replica of the 1830401 /
  * c8b1922 budget (check-then-record, roll writes the in-memory record, 100ms
  * timeout grace); the historical code was checked by running the new tests

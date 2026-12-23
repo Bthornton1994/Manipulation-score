@@ -54,6 +54,7 @@ export async function runLiveUrlModel({ log = console.log } = {}) {
     for (const v of result.violations) {
       failures.push(`controller violates ${v.invariant}: ${v.detail}; trace: ${v.trace.join(' -> ')}`);
     }
+    if (!result.complete) failures.push('controller exploration stopped at MAX_DEPTH with states left to visit; raise MAX_DEPTH');
     for (const c of REQUIRED_CONTROLLER_COVERAGE) {
       if (!result.coverage.includes(c)) failures.push(`controller exploration never reached "${c}"; widen REQUESTS/MAX_DEPTH so the pass is not vacuous`);
     }

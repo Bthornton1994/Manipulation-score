@@ -252,6 +252,15 @@ export async function preparePayload({ payload, config, fetchArticle, extractImp
 const PREPARE_FAILURE_AS_ABSTENTION = new Set(['TIMEOUT', 'FETCH_ERROR', 'TOO_MANY_REDIRECTS', 'TLS_ERROR']);
 const PREPARE_FAILURE_STATUS = { TOO_LARGE: 413, live_killed: 503 };
 
+// What a discarded graph says about spans already sent to live Jev. The graph
+// failed validation, so any count it cannot vouch for is unknown, never zero.
+function liveJevRecord(graph) {
+  const jev = graph?.engine?.jev;
+  if (jev?.mode === 'fixture' || jev?.mode === 'disabled') return {};
+  if (jev?.mode === 'live' && Number.isSafeInteger(jev.calls) && jev.calls >= 0) return { liveJevCalls: jev.calls };
+  return { liveJevCallsUnknown: true };
+}
+
 /**
  * H1: the last-resort safety net before any graph reaches a client. If the
  * pipeline ever produces a document that fails its own schema (e.g. a
@@ -270,7 +279,8 @@ export async function validateOrAbstain({ graph, prepared, config, consentAt }) 
     message: 'The analysis pipeline produced an invalid result and it was discarded rather than served.',
     config,
     userAssertedPublic: true,
-    consentAt
+    consentAt,
+    ...liveJevRecord(graph)
   });
 }
 

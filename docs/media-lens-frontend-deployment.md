@@ -339,6 +339,11 @@ budget write, keeps those calls in memory only, and can undercount spend. If
 you roll back past any of these, assert the kill switch until a fixed commit
 is deployed again.
 
+The budget file can hold `inFlightCalls` and `carriedCalls`. A worker from
+before those fields were added treats a file that contains them as invalid and
+stops live Jev. Do not run older and newer workers against the same budget
+file.
+
 ## Other deploys triggered by merging to main
 
 Merging to `main` also starts two deploys. Neither one is an ml-jev deploy:

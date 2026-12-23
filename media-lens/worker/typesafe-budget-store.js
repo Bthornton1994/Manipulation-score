@@ -1,9 +1,8 @@
-// Durable ESTIMATED TypeSafe budget counter store. Persists month, call
-// counts, token estimates, and warn flag only. Never stores article text,
-// span text, URLs, or credentials. Separate from systemd LoadCredential.
-//
-// Concurrency: exclusive lock file (O_EXCL create) + atomic tmp/rename write.
+// Persists only month, call counts, token estimate and warn flag: never article
+// text, span text, URLs or credentials. Writers hold an O_EXCL lock file and
+// write through a per-write temp file renamed over the store.
 
+import { randomBytes } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
@@ -11,7 +10,8 @@ export const DEFAULT_TYPESAFE_BUDGET_STORE_FILE = '/var/lib/media-lens/typesafe-
 export const TYPESAFE_BUDGET_STORE_VERSION = 1;
 export const BUDGET_STORE_LOCK_SUFFIX = '.lock';
 
-const ALLOWED_KEYS = new Set(['version', 'month', 'calls', 'estimatedTokens', 'warnEmitted']);
+const ALLOWED_KEYS = new Set(['version', 'month', 'calls', 'estimatedTokens', 'warnEmitted', 'inFlightCalls', 'carriedCalls']);
+const CALENDAR_MONTH = /^(19[7-9]\d|[2-9]\d{3})-(0[1-9]|1[0-2])$/;
 
 function defaultIo() {
   return {
@@ -62,9 +62,7 @@ export function acquireBudgetStoreLock(storePath, io = {}, { maxAttempts = 200, 
           } finally {
             try {
               resolvedIo.unlinkSync(lockPath);
-            } catch {
-              // Best-effort unlock.
-            }
+            } catch {}
           }
         }
       };
@@ -85,17 +83,24 @@ export function sanitizeBudgetStoreRecord(raw) {
     if (!ALLOWED_KEYS.has(key)) return null;
   }
   if (raw.version !== TYPESAFE_BUDGET_STORE_VERSION) return null;
-  if (typeof raw.month !== 'string' || !/^\d{4}-\d{2}$/.test(raw.month)) return null;
-  if (!Number.isInteger(raw.calls) || raw.calls < 0) return null;
-  if (!Number.isInteger(raw.estimatedTokens) || raw.estimatedTokens < 0) return null;
+  if (typeof raw.month !== 'string' || !CALENDAR_MONTH.test(raw.month)) return null;
+  if (!Number.isSafeInteger(raw.calls) || raw.calls < 0) return null;
+  if (!Number.isSafeInteger(raw.estimatedTokens) || raw.estimatedTokens < 0) return null;
   if (typeof raw.warnEmitted !== 'boolean') return null;
-  return {
+  const inFlightCalls = raw.inFlightCalls === undefined ? 0 : raw.inFlightCalls;
+  if (!Number.isSafeInteger(inFlightCalls) || inFlightCalls < 0 || inFlightCalls > raw.calls) return null;
+  const carriedCalls = raw.carriedCalls === undefined ? 0 : raw.carriedCalls;
+  if (!Number.isSafeInteger(carriedCalls) || carriedCalls < 0 || carriedCalls > inFlightCalls) return null;
+  const record = {
     version: TYPESAFE_BUDGET_STORE_VERSION,
     month: raw.month,
     calls: raw.calls,
     estimatedTokens: raw.estimatedTokens,
     warnEmitted: raw.warnEmitted
   };
+  if (inFlightCalls > 0) record.inFlightCalls = inFlightCalls;
+  if (carriedCalls > 0) record.carriedCalls = carriedCalls;
+  return record;
 }
 
 export function readBudgetStore(storePath, io = {}) {
@@ -126,9 +131,16 @@ export function writeBudgetStore(storePath, record, io = {}) {
     throw new Error('refusing to write invalid typesafe budget store record');
   }
   resolvedIo.mkdirSync(dirname(storePath), { recursive: true });
-  const tmpPath = `${storePath}.tmp`;
-  resolvedIo.writeFileSync(tmpPath, `${JSON.stringify(payload)}\n`, { encoding: 'utf8', mode: 0o600 });
-  resolvedIo.renameSync(tmpPath, storePath);
+  const tmpPath = `${storePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    resolvedIo.writeFileSync(tmpPath, `${JSON.stringify(payload)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    resolvedIo.renameSync(tmpPath, storePath);
+  } catch (err) {
+    try {
+      resolvedIo.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
 }
 
 /**

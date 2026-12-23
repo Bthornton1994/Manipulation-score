@@ -296,7 +296,7 @@ export function projectGraphForShadow(graph) {
         ? graph.engine.jev.mode
         : null,
       model_reported: isSafeId(reported) ? reported : null,
-      calls: Number.isInteger(calls) && calls >= 0 ? calls : 0
+      calls: calls === null ? null : Number.isInteger(calls) && calls >= 0 ? calls : 0
     }
   };
 }

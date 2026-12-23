@@ -310,6 +310,7 @@ function emptySpanResult() {
     unavailableSpanIds: new Set(),
     dispositionsBySpanId: new Map(),
     calls: 0,
+    attempts: 0,
     failures: 0,
     elapsedMs: 0,
     modelReported: null,
@@ -343,6 +344,7 @@ function finalizeSpanResult(bucket, startedAt, modelReported) {
     unavailableSpanIds: bucket.unavailableSpanIds,
     dispositionsBySpanId: bucket.dispositionsBySpanId,
     calls: bucket.calls,
+    attempts: bucket.attempts,
     failures: bucket.failedSpanIds.size,
     elapsedMs: Date.now() - startedAt,
     modelReported,
@@ -351,12 +353,20 @@ function finalizeSpanResult(bucket, startedAt, modelReported) {
   };
 }
 
-async function callLive({ baseUrl, apiKey, fetchImpl, timeoutMs, state, questions, outerSignal }) {
+// bucket.attempts counts every HTTP request sent, retries included, because
+// each one may be billed. attemptCap is the caller's budget reservation; no
+// request is sent past it.
+async function callLive({ baseUrl, apiKey, fetchImpl, timeoutMs, state, questions, outerSignal, bucket, attemptCap }) {
   let lastError = 'unknown_error';
   for (let attempt = 0; attempt < MAX_RETRY_ATTEMPTS; attempt++) {
     if (outerSignal?.aborted) {
       return { ok: false, error: 'aborted' };
     }
+    if (attemptCap != null && bucket.attempts >= attemptCap) {
+      bucket.capReached = true;
+      return { ok: false, error: 'jev_call_cap' };
+    }
+    bucket.attempts += 1;
     const controller = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -475,7 +485,11 @@ export function createJevAdapter({
           tlsCa,
           timeoutMs
         });
-  async function analyzeSpans(spans, artifact, { signal } = {}) {
+  async function analyzeSpans(spans, artifact, { signal, maxAttempts } = {}) {
+    if (maxAttempts !== undefined && (!Number.isSafeInteger(maxAttempts) || maxAttempts < 0)) {
+      throw new RangeError('Jev analyzeSpans maxAttempts must be a non-negative safe integer');
+    }
+    const attemptCap = maxAttempts === undefined ? null : maxAttempts;
     const startedAt = Date.now();
     if (mode === 'disabled') {
       return emptySpanResult();
@@ -522,7 +536,7 @@ export function createJevAdapter({
 
       await runWithConcurrency(spans, concurrency, async (span, index) => {
         if (signal?.aborted) return;
-        if (cap != null && bucket.calls >= cap) {
+        if ((cap != null && bucket.calls >= cap) || (attemptCap != null && bucket.attempts >= attemptCap)) {
           bucket.capReached = true;
           recordUnavailable(bucket, span.id, 'jev_call_cap');
           traceSpan(devTracer, questionSet, { mode, latencyMs: 0, outcome: 'unavailable', errorCategory: 'jev_call_cap' });
@@ -540,7 +554,9 @@ export function createJevAdapter({
           timeoutMs,
           state,
           questions: questionSet.questions,
-          outerSignal: signal
+          outerSignal: signal,
+          bucket,
+          attemptCap
         });
         const traceBase = {
           mode,

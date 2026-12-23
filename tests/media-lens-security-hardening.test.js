@@ -9,7 +9,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer, validateOrAbstain } from '../media-lens/worker/server.js';
 import { loadConfig } from '../media-lens/worker/config.js';
 import { validate } from '../media-lens/schema/validate.js';
@@ -20,6 +22,7 @@ import { createJevAdapter } from '../media-lens/worker/adapters/jev.js';
 import { analyze } from '../media-lens/worker/analyze.js';
 import { prepareFromPastedText, emptyPreparedArtifactStub } from '../media-lens/worker/prepare.js';
 import { detectSeam, extractSeam } from './helpers/python-extractor-host.js';
+import { liveUrlGraph } from './helpers/media-lens-graphs.js';
 
 function requestJson(server, { method, path, body }) {
   return new Promise((resolve, reject) => {
@@ -92,9 +95,12 @@ test('H1: a mock Jev returning an out-of-taxonomy choice for every span never pr
     });
   });
   const mockJevAddress = mockJev.address();
+  // The default store is a production path. Live calls fail closed when it is unwritable.
+  const budgetDir = await mkdtemp(join(tmpdir(), 'media-lens-h1-budget-'));
 
   const config = loadConfig({
     MEDIA_LENS_MODE: 'live',
+    MEDIA_LENS_TYPESAFE_BUDGET_FILE: join(budgetDir, 'typesafe-budget.json'),
     MEDIA_LENS_ENABLE_LIVE: 'true',
     MEDIA_LENS_ENABLE_LIVE_URL: 'true',
     MEDIA_LENS_TYPESAFE_API_KEY: 'test-key',
@@ -165,6 +171,48 @@ test('H1: validateOrAbstain discards a hand-broken graph and serves a valid abst
   assert.equal(validate(result).valid, true, 'the fallback graph itself must be schema-valid');
   assert.ok(!result.observations.some((o) => o.signal === 'outlet_is_untrustworthy_propaganda'));
   assert.ok(result.abstentions.some((a) => a.reason === 'engine_failure'));
+});
+
+// The discarded graph is the only record of what already left the worker, so
+// the fallback must carry it. The graph is invalid, so a count it cannot
+// vouch for becomes "unknown", never "nothing was sent".
+for (const [name, jev, expected] of [
+  ['counted live calls', { mode: 'live', calls: 4 }, { mode: 'live', calls: 4, occurred: [true] }],
+  ['an unknown live count', { mode: 'live', calls: null }, { mode: 'live', calls: null, occurred: ['unknown'] }],
+  ['a malformed live count', { mode: 'live', calls: 'four' }, { mode: 'live', calls: null, occurred: ['unknown'] }],
+  ['a negative live count', { mode: 'live', calls: -1 }, { mode: 'live', calls: null, occurred: ['unknown'] }],
+  ['a malformed mode', { mode: 'other', calls: 4 }, { mode: 'live', calls: null, occurred: ['unknown'] }],
+  ['no live calls', { mode: 'live', calls: 0 }, { mode: 'disabled', calls: 0, occurred: [] }],
+  ['fixture calls', { mode: 'fixture', calls: 4 }, { mode: 'disabled', calls: 0, occurred: [] }],
+  ['disabled Jev', { mode: 'disabled', calls: 0 }, { mode: 'disabled', calls: 0, occurred: [] }]
+]) {
+  test(`H1: a discarded graph with ${name} keeps a truthful external-processing record`, async () => {
+    const good = await liveUrlGraph();
+    const graph = { ...good, schema: 'broken', engine: { ...good.engine, jev: { ...good.engine.jev, ...jev } } };
+    assert.equal(validate(graph).valid, false);
+
+    const prepared = { ...emptyPreparedArtifactStub({ inputMode: 'url' }), textLengthChars: 500 };
+    const config = loadConfig({ MEDIA_LENS_MODE: 'live', MEDIA_LENS_ENABLE_LIVE: 'true', MEDIA_LENS_TYPESAFE_API_KEY: 'test-key' });
+    const result = await validateOrAbstain({ graph, prepared, config, consentAt: null });
+
+    assert.deepEqual(validate(result).errors, []);
+    assert.ok(result.abstentions.some((a) => a.reason === 'engine_failure'));
+    assert.deepEqual(
+      {
+        mode: result.engine.jev.mode,
+        calls: result.engine.jev.calls,
+        occurred: result.privacy.external_processing.map((entry) => entry.occurred)
+      },
+      expected
+    );
+  });
+}
+
+test('H1: a fixture worker never reports live processing for a discarded graph', async () => {
+  const prepared = { ...emptyPreparedArtifactStub({ inputMode: 'fixture' }), textLengthChars: 500 };
+  const result = await validateOrAbstain({ graph: null, prepared, config: loadConfig({ MEDIA_LENS_MODE: 'fixture' }), consentAt: null });
+  assert.equal(result.engine.jev.calls, 0);
+  assert.deepEqual(result.privacy.external_processing, []);
 });
 
 // ---------------------------------------------------------------------------

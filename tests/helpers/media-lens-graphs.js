@@ -159,6 +159,20 @@ export async function liveTimeoutAbstentionGraph({ calls = 3 } = {}) {
   });
 }
 
+/** The per-analysis timeout when the live Jev adapter never reports a count. */
+export async function liveUnknownTimeoutGraph() {
+  const config = loadConfig({});
+  config.limits = { ...config.limits, perAnalysisTimeoutMs: 30 };
+  return analyze({
+    prepared: preparedLiveArticle(),
+    config,
+    jevAdapter: { mode: 'live', analyzeSpans: () => new Promise(() => {}) },
+    newsjackAdapter: { mode: 'disabled', getStoryContext: async () => null },
+    userAssertedPublic: true,
+    consentAt: new Date().toISOString()
+  });
+}
+
 /**
  * Early-exit graphs from the worker's analyze(): each returns before any
  * adapter runs, so the adapters here are never called.

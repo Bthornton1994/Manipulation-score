@@ -40,6 +40,9 @@ import {
 } from '../media-lens/worker/alert.js';
 import { validate } from '../media-lens/schema/validate.js';
 import { createAuditLogger } from '../media-lens/worker/audit.js';
+import { TRAFILATURA_VERSION } from '../media-lens/worker/trafilatura-extract.js';
+
+const detectEnglish = async () => ({ status: 'ok', detected_language: 'en' });
 
 const EXACT_LIVE_URL_OVERSIZED =
   'This public page is too long for Media Lens live analysis. No manipulation analysis or score was generated. Try a shorter public article.';
@@ -352,7 +355,8 @@ test('timeout after live Jev still exposes calls for ESTIMATED budget accounting
   config.limits = { ...config.limits, perAnalysisTimeoutMs: 40, maxJevCallsPerAnalysis: 160 };
 
   const prepared = await prepareFromPastedText({
-    text: 'A '.repeat(150) + 'long enough body for timeout budget undercount regression.'
+    text: 'A '.repeat(150) + 'long enough body for timeout budget undercount regression.',
+    detectImpl: detectEnglish
   });
   const billedCalls = 4;
   const budget = createTypesafeBudget({
@@ -405,11 +409,7 @@ test('timeout after live Jev still exposes calls for ESTIMATED budget accounting
   );
   assert.equal(validate(graph).valid, true);
 
-  // Mirror server.js: record whatever live calls the graph reports.
-  if (jevAdapter.mode === 'live' && (graph.engine?.jev?.calls || 0) > 0) {
-    budget.recordCalls(graph.engine.jev.calls);
-  }
-  assert.equal(budget.getSnapshot().calls, billedCalls);
+  assert.equal(budget.getSnapshot().calls, billedCalls, 'analyze settles the exact reported calls; no caller-side recordCalls');
 });
 
 test('timeout while live Jev is in-flight still records calls once the adapter settles', async () => {
@@ -417,7 +417,8 @@ test('timeout while live Jev is in-flight still records calls once the adapter s
   config.limits = { ...config.limits, perAnalysisTimeoutMs: 30, maxJevCallsPerAnalysis: 160 };
 
   const prepared = await prepareFromPastedText({
-    text: 'A '.repeat(150) + 'long enough body for in-flight Jev timeout budget test.'
+    text: 'A '.repeat(150) + 'long enough body for in-flight Jev timeout budget test.',
+    detectImpl: detectEnglish
   });
   const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 100, stopUsd: 200 });
 
@@ -461,8 +462,7 @@ test('timeout while live Jev is in-flight still records calls once the adapter s
 
   assert.ok(graph.abstentions.some((a) => a.reason === 'engine_unavailable'));
   assert.equal(graph.engine.jev.calls, 3);
-  if (graph.engine.jev.calls > 0) budget.recordCalls(graph.engine.jev.calls);
-  assert.equal(budget.getSnapshot().calls, 3);
+  assert.equal(budget.getSnapshot().calls, 3, 'the late adapter report inside the settle grace is billed exactly');
 });
 
 test('live Jev capReached after billed calls still exposes calls for ESTIMATED budget accounting', async () => {
@@ -470,7 +470,8 @@ test('live Jev capReached after billed calls still exposes calls for ESTIMATED b
   config.limits = { ...config.limits, maxJevCallsPerAnalysis: 160 };
 
   const prepared = await prepareFromPastedText({
-    text: 'A '.repeat(150) + 'long enough body for cap-reached budget undercount regression.'
+    text: 'A '.repeat(150) + 'long enough body for cap-reached budget undercount regression.',
+    detectImpl: detectEnglish
   });
   const billedCalls = 5;
   const budget = createTypesafeBudget({ estimatedUsdPerCall: 1, warnUsd: 100, stopUsd: 200 });
@@ -511,11 +512,7 @@ test('live Jev capReached after billed calls still exposes calls for ESTIMATED b
   );
   assert.equal(validate(graph).valid, true);
 
-  // Mirror server.js: record whatever live calls the graph reports.
-  if (jevAdapter.mode === 'live' && (graph.engine?.jev?.calls || 0) > 0) {
-    budget.recordCalls(graph.engine.jev.calls);
-  }
-  assert.equal(budget.getSnapshot().calls, billedCalls);
+  assert.equal(budget.getSnapshot().calls, billedCalls, 'analyze settles the exact reported calls; no caller-side recordCalls');
 });
 
 test('R2: ESTIMATED budget store persists across process restart within the same UTC month', async () => {
@@ -577,7 +574,10 @@ test('R2c: an unreadable budget store abstains with store copy and makes no prov
   assert.equal(typesafeBudget.isStoreUnavailable(), true);
 
   const config = loadConfig({ MEDIA_LENS_MODE: 'live', MEDIA_LENS_ENABLE_LIVE: 'true' });
-  const prepared = await prepareFromPastedText({ text: 'The council voted on Tuesday to approve the drainage plan. '.repeat(8) });
+  const prepared = await prepareFromPastedText({
+    text: 'The council voted on Tuesday to approve the drainage plan. '.repeat(8),
+    detectImpl: detectEnglish
+  });
   prepared.artifact.inputMode = 'url';
   let providerHits = 0;
   const graph = await analyze({
@@ -674,7 +674,37 @@ test('R2g: a budget record that becomes unreadable after startup fails closed', 
   assert.equal(budget.isStoreUnavailable(), true);
 });
 
-test('R2h: through the server, a budget write failure lets one analysis finish and stops the next before any provider call', async () => {
+function lockDeniedAfter(allowed) {
+  let granted = 0;
+  return {
+    openSync(path, flags, mode) {
+      if (String(path).endsWith('.lock')) {
+        if (granted >= allowed) throw Object.assign(new Error('lock denied'), { code: 'EACCES' });
+        granted += 1;
+      }
+      return openSync(path, flags, mode);
+    }
+  };
+}
+
+const R2H_PARAGRAPHS = [
+  'The regional transport authority published its annual maintenance report on Tuesday, covering bridges, tunnels, and ferry piers across the district.',
+  'The report lists inspection dates for each structure and notes which repairs were completed during the year and which were moved to the next budget cycle.',
+  "Engineers inspected the main suspension cables twice and recorded the results in the authority's public asset register for the coming year."
+];
+
+function englishExtractStub(paragraphs, title = 'Budget write failure page') {
+  return async () => ({
+    status: 'ok',
+    text: paragraphs.join('\n'),
+    title,
+    extractor_version: TRAFILATURA_VERSION,
+    detected_language: 'en',
+    html_lang: 'en'
+  });
+}
+
+async function runBudgetIoThroughServer(budgetIo) {
   const dir = await mkdtemp(join(tmpdir(), 'media-lens-budget-e2e-'));
   const storePath = join(dir, 'typesafe-budget.json');
   let providerCalls = 0;
@@ -697,11 +727,7 @@ test('R2h: through the server, a budget write failure lets one analysis finish a
     });
   });
   await listen(provider);
-  const html = `<!doctype html><html lang="en"><head><title>Budget write failure page</title></head><body><main><article>
-    <p>The regional transport authority published its annual maintenance report on Tuesday, covering bridges, tunnels, and ferry piers across the district.</p>
-    <p>The report lists inspection dates for each structure and notes which repairs were completed during the year and which were moved to the next budget cycle.</p>
-    <p>Engineers inspected the main suspension cables twice and recorded the results in the authority's public asset register for the coming year.</p>
-  </article></main></body></html>`;
+  const html = `<!doctype html><html lang="en"><head><title>Budget write failure page</title></head><body><main><article>${R2H_PARAGRAPHS.map((p) => `<p>${p}</p>`).join('')}</article></main></body></html>`;
   const config = liveUrlConfig({
     MEDIA_LENS_TYPESAFE_BASE_URL: `http://127.0.0.1:${provider.address().port}`,
     MEDIA_LENS_TYPESAFE_BUDGET_FILE: storePath,
@@ -711,28 +737,53 @@ test('R2h: through the server, a budget write failure lets one analysis finish a
   });
   const server = await listen(
     createServer(config, {
-      budgetIo: lockDeniedIo(),
+      budgetIo,
       auditLogger: createAuditLogger({ write: () => {} }),
+      extractImpl: englishExtractStub(R2H_PARAGRAPHS),
       fetchArticle: async () => ({ html, contentType: 'text/html', fetchStatus: '200', fetchedAt: new Date().toISOString() })
     })
   );
+  const body = { user_asserted_public: true, mode: 'url', url: 'https://en.wikipedia.org/wiki/Budget_write_failure' };
+  const results = [];
   try {
-    const body = { user_asserted_public: true, mode: 'url', url: 'https://en.wikipedia.org/wiki/Budget_write_failure' };
-    const first = await requestJson(server, { method: 'POST', path: '/analyze', body });
-    assert.equal(first.status, 200);
-    const firstCalls = providerCalls;
-    assert.ok(firstCalls > 0, 'first analysis reaches the provider');
-
-    const second = await requestJson(server, { method: 'POST', path: '/analyze', body });
-    assert.equal(second.status, 200);
-    assert.equal(providerCalls, firstCalls, 'no provider call after the failed write');
-    const abstention = second.body.abstentions.find((a) => a.reason === 'engine_unavailable');
-    assert.ok(abstention);
-    assert.equal(abstention.message, 'The TypeSafe ESTIMATED budget record could not be read or updated, so no live Jev analysis was performed.');
+    for (let i = 0; i < 2; i += 1) {
+      const res = await requestJson(server, { method: 'POST', path: '/analyze', body });
+      results.push({ res, providerCallsAfter: providerCalls });
+    }
   } finally {
     server.close();
     provider.close();
   }
+  return { results, storePath };
+}
+
+const STORE_UNAVAILABLE_COPY = 'The TypeSafe ESTIMATED budget record could not be read or updated, so no live Jev analysis was performed.';
+
+test('R2h(a): through the server, a budget lock denied at reserve makes zero provider calls', async () => {
+  const { results } = await runBudgetIoThroughServer(lockDeniedIo());
+  for (const { res, providerCallsAfter } of results) {
+    assert.equal(res.status, 200);
+    assert.equal(providerCallsAfter, 0, 'a reservation that cannot be written must never reach the provider');
+    const abstention = res.body.abstentions.find((a) => a.reason === 'engine_unavailable');
+    assert.ok(abstention);
+    assert.equal(abstention.message, STORE_UNAVAILABLE_COPY);
+  }
+});
+
+test('R2h(b): through the server, a reserve that succeeds and a settle that fails lets that analysis finish and stops the next before any provider call', async () => {
+  const { results, storePath } = await runBudgetIoThroughServer(lockDeniedAfter(1));
+  const [first, second] = results;
+  assert.equal(first.res.status, 200);
+  assert.ok(first.providerCallsAfter > 0, 'the reserved analysis reaches the provider');
+  assert.ok(!first.res.body.abstentions.some((a) => a.message === STORE_UNAVAILABLE_COPY));
+
+  assert.equal(second.res.status, 200);
+  assert.equal(second.providerCallsAfter, first.providerCallsAfter, 'no provider call after the failed settle');
+  const abstention = second.res.body.abstentions.find((a) => a.reason === 'engine_unavailable');
+  assert.ok(abstention);
+  assert.equal(abstention.message, STORE_UNAVAILABLE_COPY);
+  // The durable record keeps the full reservation: a failed settle never refunds.
+  assert.ok(JSON.parse(await readFile(storePath, 'utf8')).calls >= first.providerCallsAfter);
 });
 
 test('R2i: invalid kind and live fixture requests are rejected before any fetch, provider call, or audit line', async () => {
@@ -920,7 +971,7 @@ test('analyze fail-closes live Jev when ESTIMATED monthly budget is already stop
 
   let fetchHits = 0;
   const graph = await analyze({
-    prepared: await prepareFromPastedText({ text: 'A '.repeat(150) + 'enough text here.' }),
+    prepared: await prepareFromPastedText({ text: 'A '.repeat(150) + 'enough text here.', detectImpl: detectEnglish }),
     config,
     jevAdapter: createJevAdapter({
       mode: 'live',
@@ -1305,6 +1356,10 @@ test('server emits budget warn alert through injected mock transport without blo
           return { ok: true };
         }
       }),
+      extractImpl: englishExtractStub(
+        ['The council voted on Tuesday to approve the drainage plan after the river flooded downtown streets. '.repeat(12).trim()],
+        'Council drainage vote'
+      ),
       fetchArticle: async () => ({
         html:
           '<html lang="en"><body><p>' +

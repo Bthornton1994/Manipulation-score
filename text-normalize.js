@@ -5,6 +5,20 @@ const FORMAT_CHARS = /[\u200B-\u200D\uFEFF]/g;
 /** Combining grapheme joiner — Mn, not Cf; same between-token joiner class as U+2060. */
 const COMBINING_GRAPHEME_JOINER = /\u034F/g;
 
+/** HTML/XML tags pasted from chat clients; strip so they cannot sit between threat tokens. */
+const HTML_TAG = /<\/?[a-zA-Z][^>]*>/g;
+/** Common space entities that survive as literal text (NFKC does not decode them). */
+const HTML_SPACE_ENTITY = /&nbsp;|&#0*160;|&#x0*a0;/gi;
+
+/**
+ * Single-word wrappers that break `\bkill\s+you\b` when glued to a token
+ * (`"kill"`, `**kill**`, `(you)`). Phrase-level quotes like
+ * `said "I will kill you"` are left intact so attribution can still see them.
+ */
+const SINGLE_WORD_QUOTE_WRAP = /["'](\p{L}+)["']/gu;
+const SINGLE_WORD_MD_EMPHASIS = /(?:\*{1,2}|_{1,2})(\p{L}+)(?:\*{1,2}|_{1,2})/gu;
+const SINGLE_WORD_PAREN_WRAP = /\((\p{L}+)\)/gu;
+
 /**
  * Map C0/C1 controls to spaces while preserving newline/CR for paragraph splits.
  * JS `\s` does not treat most Cc (including NEL U+0085) as whitespace.
@@ -19,6 +33,10 @@ function mapControlChars(ch) {
  * Between-token Cc/Cf separators are space-mapped (not stripped) so patterns like
  * `\bkill\s+you\b` still match. FORMAT_CHARS / soft hyphen remain strip-mode for
  * mid-word repair; between-word strip-glue for those is tracked separately (#57).
+ *
+ * Single-word ASCII/markup wrappers and HTML tags/space-entities are unwrapped so
+ * pasted chat emphasis cannot hide kill/hurt threats; phrase-level quotes stay for
+ * third-party attribution.
  */
 export function normalizeAnalysisText(text) {
   return (text || '')
@@ -27,6 +45,11 @@ export function normalizeAnalysisText(text) {
     .replace(/\u00AD/g, '')
     .replace(SMART_APOSTROPHE, "'")
     .replace(SMART_QUOTE, '"')
+    .replace(HTML_SPACE_ENTITY, ' ')
+    .replace(HTML_TAG, ' ')
+    .replace(SINGLE_WORD_QUOTE_WRAP, '$1')
+    .replace(SINGLE_WORD_MD_EMPHASIS, '$1')
+    .replace(SINGLE_WORD_PAREN_WRAP, '$1')
     .replace(UNICODE_SPACES, ' ')
     .replace(/\p{Cc}/gu, mapControlChars)
     .replace(/\p{Cf}/gu, ' ')

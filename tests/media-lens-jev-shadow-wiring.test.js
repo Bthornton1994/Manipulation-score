@@ -61,6 +61,24 @@ function listen(server) {
   });
 }
 
+// Reports whether the /analyze response had already been sent, so shadow order is
+// checked directly instead of by how long the request took.
+function trackAnalyzeResponse(server) {
+  let response = null;
+  server.prependListener('request', (req, res) => {
+    if (req.url === '/analyze') response = res;
+  });
+  return () => response?.writableEnded === true;
+}
+
+// The limit only stops a broken run from hanging. Slowness alone should not reach it.
+async function waitFor(done, limitMs = 30000) {
+  const deadline = Date.now() + limitMs;
+  while (!done() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 function fixtureBody(fixtureId) {
   return {
     user_asserted_public: true,
@@ -430,18 +448,24 @@ test('enabled /analyze keeps the production body, logs provenance, and survives 
     releaseSink = resolve;
   });
   let sinkReleased = false;
+  let analyzeResponseSent = () => false;
+  const sentBeforeShadow = [];
   const config = loadConfig({ MEDIA_LENS_MODE: 'fixture', MEDIA_LENS_JEV_SHADOW: 'true' });
   const server = await listen(
     createServer(config, {
       typesafeBudget,
       shadowSink(report) {
         seen.push(report);
+        sentBeforeShadow.push(analyzeResponseSent());
+        // If /analyze is waiting, let it finish so the assertion fails instead of hanging.
+        if (!sentBeforeShadow[0]) releaseSink();
         return sinkGate.then(() => {
           sinkReleased = true;
         });
       }
     })
   );
+  analyzeResponseSent = trackAnalyzeResponse(server);
   try {
     const offServer = await listen(createServer(loadConfig({ MEDIA_LENS_MODE: 'fixture' })));
     try {
@@ -449,12 +473,9 @@ test('enabled /analyze keeps the production body, logs provenance, and survives 
       const healthOff = await requestJson(offServer, { method: 'GET', path: '/health' });
       assert.deepEqual(healthOn.body, healthOff.body);
 
-      const res = await Promise.race([
-        requestJson(server, { method: 'POST', path: '/analyze', body: fixtureBody('synthetic-01-quoted-vs-authorial') }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('analyze waited on shadow')), 2000))
-      ]);
+      const res = await requestJson(server, { method: 'POST', path: '/analyze', body: fixtureBody('synthetic-01-quoted-vs-authorial') });
       assert.equal(res.status, 200);
-      assert.equal(sinkReleased, false);
+      assert.equal(sinkReleased, false, 'analyze waited on shadow');
       const off = await requestJson(offServer, { method: 'POST', path: '/analyze', body: fixtureBody('synthetic-01-quoted-vs-authorial') });
       const baseline = await runFixture('synthetic-01-quoted-vs-authorial');
       assert.equal(stableGraph(res.body), stableGraph(off.body));
@@ -463,11 +484,9 @@ test('enabled /analyze keeps the production body, logs provenance, and survives 
       assert.equal(recorded.length, 0);
       assert.equal(fetchCalls, 0);
 
-      const deadline = Date.now() + 1000;
-      while (seen.length === 0 && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+      await waitFor(() => seen.length > 0);
       assert.equal(seen.length, 1);
+      assert.deepEqual(sentBeforeShadow, [true], 'analyze waited on shadow');
       const report = seen[0];
       assert.equal(report.shadow_enabled, true);
       assert.equal(report.not_model_accuracy, true);
@@ -547,10 +566,7 @@ test('enabled /analyze keeps the production body, logs provenance, and survives 
         body: { user_asserted_public: true, mode: 'pasted_text', text: pasted, consent_at: CONSENT_AT }
       });
       assert.equal(pasteRes.status, 200);
-      const deadline = Date.now() + 1000;
-      while (pasteSeen.length === 0 && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+      await waitFor(() => pasteSeen.length > 0);
       assert.equal(pasteSeen.length, 1);
       assert.equal(pasteSeen[0].article_id, pasteRes.body.artifact.text_sha256);
       assert.doesNotMatch(JSON.stringify(pasteSeen[0]), /SENTINEL_PRIVATE_PASTE_/);
@@ -578,10 +594,7 @@ test('enabled /analyze keeps the production body, logs provenance, and survives 
       const baseline = await runFixture('synthetic-06-short-excerpt');
       assert.equal(stableGraph(failRes.body), stableGraph(baseline));
       assert.equal(failRes.body.engine.jev.calls, 0);
-      const deadline = Date.now() + 1000;
-      while (!failed && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+      await waitFor(() => failed);
       assert.equal(failed, true);
       assert.doesNotMatch(failRes.raw, /sk-supersecretvalue/);
     } finally {

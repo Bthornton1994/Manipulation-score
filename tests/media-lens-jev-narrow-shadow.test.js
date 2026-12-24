@@ -131,6 +131,24 @@ function syntheticGraph() {
   };
 }
 
+// Reports whether the /analyze response had already been sent, so shadow order is
+// checked directly instead of by how long the request took.
+function trackAnalyzeResponse(server) {
+  let response = null;
+  server.prependListener('request', (req, res) => {
+    if (req.url === '/analyze') response = res;
+  });
+  return () => response?.writableEnded === true;
+}
+
+// The limit only stops a broken run from hanging. Slowness alone should not reach it.
+async function waitFor(done, limitMs = 30000) {
+  const deadline = Date.now() + limitMs;
+  while (!done() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 function limitEnv(overrides = {}) {
   return {
     MEDIA_LENS_MODE: 'fixture',
@@ -643,9 +661,12 @@ test('fixture /analyze keeps the production body when narrow shadow is off and w
       releaseProvider = resolve;
     });
     let providerReleased = false;
+    let analyzeResponseSent = () => false;
+    const sentBeforeShadow = [];
     const seen = [];
     const budgetCalls = [];
-    const config = loadConfig(limitEnv());
+    // A long call limit keeps the held provider from timing out on a slow machine.
+    const config = loadConfig(limitEnv({ [NARROW_SHADOW_LIMIT_ENV.timeoutMs]: '120000' }));
     assert.equal(narrowShadowLiveNetworkPermitted(config), false);
     const server = await listen(
       createServer(config, {
@@ -662,6 +683,9 @@ test('fixture /analyze keeps the production body when narrow shadow is off and w
         narrowShadowProvider: {
           async ask(request) {
             calls.push(request);
+            sentBeforeShadow.push(analyzeResponseSent());
+            // If /analyze is waiting, let it finish so the assertion fails instead of hanging.
+            if (!sentBeforeShadow[0]) releaseProvider();
             await providerGate;
             providerReleased = true;
             const role = request.state?.span?.role;
@@ -685,17 +709,15 @@ test('fixture /analyze keeps the production body when narrow shadow is off and w
         }
       })
     );
+    analyzeResponseSent = trackAnalyzeResponse(server);
     try {
-      const res = await Promise.race([
-        requestJson(server, {
-          method: 'POST',
-          path: '/analyze',
-          body: { user_asserted_public: true, mode: 'fixture', fixture_id: 'synthetic-01-quoted-vs-authorial', consent_at: CONSENT_AT }
-        }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('analyze waited on narrow shadow')), 2000))
-      ]);
+      const res = await requestJson(server, {
+        method: 'POST',
+        path: '/analyze',
+        body: { user_asserted_public: true, mode: 'fixture', fixture_id: 'synthetic-01-quoted-vs-authorial', consent_at: CONSENT_AT }
+      });
       assert.equal(res.status, 200);
-      assert.equal(providerReleased, false);
+      assert.equal(providerReleased, false, 'analyze waited on narrow shadow');
       const baseline = await runFixture('synthetic-01-quoted-vs-authorial');
       assert.equal(stableGraph(res.body), stableGraph(baseline));
       assert.equal(res.body.engine.jev.calls, baseline.engine.jev.calls);
@@ -704,11 +726,9 @@ test('fixture /analyze keeps the production body when narrow shadow is off and w
       assert.equal(budgetCalls.length, 0);
       assert.equal(fetchCalls, 0);
       releaseProvider();
-      const deadline = Date.now() + 1000;
-      while (seen.length === 0 && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+      await waitFor(() => seen.length > 0);
       assert.equal(seen.length, 1);
+      assert.equal(sentBeforeShadow.every((sent) => sent === true), true, 'analyze waited on narrow shadow');
       const report = seen[0];
       assert.equal(report.shadow_only, true);
       assert.equal(report.not_model_accuracy, true);

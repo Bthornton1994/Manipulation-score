@@ -159,6 +159,25 @@ function parseHtml(html) {
   return buildTree(tokenize(html));
 }
 
+/**
+ * Decode one HTML numeric character reference to a Unicode scalar.
+ * Invalid or out-of-range values are left unchanged so matching stays
+ * conservative. Trafilatura/Python html.unescape already expands these;
+ * the walker must do the same or WordPress wptexturize bodies
+ * (&#8217;, &#8220;, …) fail to match extracted lines and are dropped.
+ */
+function decodeNumericEntity(match, hex, dec) {
+  const codePoint = hex != null ? parseInt(hex, 16) : Number(dec);
+  if (!Number.isInteger(codePoint) || codePoint < 0 || codePoint > 0x10ffff) {
+    return match;
+  }
+  try {
+    return String.fromCodePoint(codePoint);
+  } catch {
+    return match;
+  }
+}
+
 function decodeEntities(str) {
   return str
     .replace(/&nbsp;/g, ' ')
@@ -172,7 +191,8 @@ function decodeEntities(str) {
     .replace(/&ldquo;/g, '\u201c')
     .replace(/&rdquo;/g, '\u201d')
     .replace(/&lsquo;/g, '\u2018')
-    .replace(/&rsquo;/g, '\u2019');
+    .replace(/&rsquo;/g, '\u2019')
+    .replace(/&#x([0-9a-fA-F]+);|&#(\d+);/g, decodeNumericEntity);
 }
 
 function isHiddenNode(node) {

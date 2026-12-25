@@ -26,6 +26,18 @@ export function pythonExtractorDown() {
   return downProbe;
 }
 
+function decodeNumericEntity(match, hex, dec) {
+  const codePoint = hex != null ? parseInt(hex, 16) : Number(dec);
+  if (!Number.isInteger(codePoint) || codePoint < 0 || codePoint > 0x10ffff) {
+    return match;
+  }
+  try {
+    return String.fromCodePoint(codePoint);
+  } catch {
+    return match;
+  }
+}
+
 function decodeEntities(text) {
   return text
     .replace(/&quot;/g, '"')
@@ -33,7 +45,9 @@ function decodeEntities(text) {
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&');
+    .replace(/&amp;/g, '&')
+    // Match prepare.js / Trafilatura: WordPress numeric curly quotes etc.
+    .replace(/&#x([0-9a-fA-F]+);|&#(\d+);/g, decodeNumericEntity);
 }
 
 function visibleBlockText(html) {

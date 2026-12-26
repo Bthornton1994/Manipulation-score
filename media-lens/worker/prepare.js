@@ -759,10 +759,40 @@ function extractedMatchLines(text) {
 }
 
 /**
+ * Trafilatura 2.2.0 (include_tables, include_formatting=False) emits table
+ * rows as markdown: "| cell |" or "| a | b |". Walker blocks are the cell
+ * text without pipes. Return alternate match lines with pipes removed (and
+ * each multi-column cell on its own) so leaf/nested table cells can match.
+ * Returns null when no line looks like a markdown table row — same shape as
+ * the list-marker unmarked index (absent when unused).
+ */
+function tablePipeMatchLines(lines) {
+  const variants = [];
+  let any = false;
+  for (const line of lines) {
+    if (!(line.startsWith('|') && line.endsWith('|') && line.length >= 2)) continue;
+    any = true;
+    const cells = line
+      .slice(1, -1)
+      .split('|')
+      .map((cell) => collapseWhitespace(cell))
+      .filter((cell) => cell.length > 0);
+    if (cells.length === 0) continue;
+    const joined = collapseWhitespace(cells.join(' '));
+    variants.push(joined);
+    if (cells.length > 1) {
+      for (const cell of cells) variants.push(cell);
+    }
+  }
+  return any ? variants : null;
+}
+
+/**
  * The walked blocks that equal one extracted line or a run of consecutive
  * lines, in walk order, each with its text as keptText leaves it. A walked
  * <li> may also match after the extractor's list marker is removed from each
- * line.
+ * line. A walked table cell may also match after Trafilatura's markdown table
+ * pipes are removed (and multi-column rows expose each cell).
  *
  * The run search has a budget of RUN_SEARCH_MIN_STEPS plus
  * RUN_SEARCH_STEPS_PER_CHAR steps per character of line and block text, shared
@@ -776,10 +806,13 @@ function keptExtractedBlocks(blocks, lines) {
   const unmarkedLines = lines.map((line) => line.replace(EXTRACTED_LIST_MARKER, ''));
   const plain = lineIndex(lineKeys);
   const unmarked = unmarkedLines.some((line, index) => line !== lines[index]) ? lineIndex(keysOf(unmarkedLines)) : plain;
+  const tableLines = tablePipeMatchLines(lines);
+  const table = tableLines ? lineIndex(keysOf(tableLines)) : null;
   const keyed = blocks
     .map((block) => ({ block, key: matchKey(normalizeMatchText(block.text || '')), listItem: block.listItem === true }))
     .filter(({ key }) => key.length > 0);
-  const equalsLine = ({ key, listItem }) => plain.has(key) || (listItem && unmarked.has(key));
+  const equalsLine = ({ key, listItem }) =>
+    plain.has(key) || (listItem && unmarked.has(key)) || (table !== null && table.has(key));
   const rest = keyed.filter((entry) => !equalsLine(entry));
 
   const lineChars = lineKeys.reduce((total, key) => total + key.length, 0);

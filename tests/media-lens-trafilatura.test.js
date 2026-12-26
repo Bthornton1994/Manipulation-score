@@ -1997,15 +1997,16 @@ test('a Google Docs wrapper around the body is walked through, so its paragraphs
 
 test('a figure inside a paragraph div and a blockquote inside an inline wrapper are walked through, so the caption and quoted roles are kept under real Trafilatura extraction', async () => {
   // Trafilatura 2.2.0 removes a <figure> unless it holds a table, in which
-  // case it keeps the caption and the table rows as lines. Read as a leaf,
-  // the paragraph <div> would be one block joining its text, the table cells,
-  // and the caption, which equals no line or run, so nothing of it would be
-  // kept; and the pull-quote <div> would be one authorial block. Walked
-  // through, the figcaption is a caption and the blockquote is quoted. The
-  // blockquote equals one line and keeps walker blocks; Trafilatura drops
-  // the <h1> as the page title. The paragraph text directly inside the <div>
-  // next to the figure has no block, so it is lost: the known limitation for
-  // text the walker has no block for.
+  // case it keeps the caption and the table rows as markdown lines
+  // ("| Year | Delays |"). Read as a leaf, the paragraph <div> would be one
+  // block joining its text, the table cells, and the caption, which equals no
+  // line or run, so nothing of it would be kept; and the pull-quote <div>
+  // would be one authorial block. Walked through, leaf table cells match
+  // after markdown pipes are stripped, the figcaption is a caption, and the
+  // blockquote is quoted. The blockquote equals one line and keeps walker
+  // blocks; Trafilatura drops the <h1> as the page title. The paragraph text
+  // directly inside the <div> next to the figure has no block, so it is lost:
+  // the known limitation for text the walker has no block for.
   const headline = 'Company faces inquiry after safety report';
   const lead = 'The city council opened an inquiry after residents raised alarms about factory emissions near the river.';
   const beside = 'Investigators found that the company hid safety test failures from regulators for more than two years.';
@@ -2033,17 +2034,21 @@ test('a figure inside a paragraph div and a blockquote inside an inline wrapper 
   });
   assert.equal(prepared.extraction.status, 'ok');
   assert.equal(prepared.preparedText.includes('Privacy'), false);
-  assert.equal(prepared.preparedText.includes('Year'), false);
   assert.deepEqual(
     prepared.spans.map((span) => [span.role, span.role_basis, span.text]),
     [
       ['authorial', 'default', lead],
+      ['authorial', 'default', 'Year'],
+      ['authorial', 'default', 'Delays'],
+      ['authorial', 'default', '2025'],
+      ['authorial', 'default', '3'],
       ['caption', 'html_structure', caption],
       ['quoted', 'blockquote', quote],
       ['authorial', 'default', close]
     ]
   );
   assert.equal(prepared.preparedText.includes(beside), false);
+  assert.equal(prepared.preparedText.includes('|'), false);
   for (const span of prepared.spans) {
     assert.equal(prepared.preparedText.slice(span.start, span.end), span.text);
   }
@@ -2269,6 +2274,88 @@ test('table cell with nested paragraphs still emits the nested blocks', async ()
   assert.match(prepared.preparedText, /Investigators found that the company hid safety test failures/);
 });
 
+test('Trafilatura markdown table pipes do not silently drop table body when headline matches', async () => {
+  // Real Trafilatura 2.2.0 emits "| cell |" for table rows. Prior tests mocked
+  // plain lines, so #162's leaf-cell walker still dropped the body once a
+  // matching <h1> kept walker mode and pipe-decorated lines never equaled
+  // cell text. This case uses the pinned extractor (no extractImpl mock).
+  const headline = 'Company faces inquiry after safety report';
+  const para1 = 'The city council opened an inquiry after residents raised alarms about factory emissions near the river.';
+  const para2 =
+    'Investigators found that the company hid safety test failures from regulators for more than two years.';
+  const para3 = 'Officials said further hearings will examine whether criminal charges are warranted under state law.';
+  const html = `<!doctype html>
+<html lang="en"><head><title>Safety probe</title></head>
+<body>
+<article>
+<h1>${headline}</h1>
+<table>
+<tr><td><p>${para1}</p></td></tr>
+<tr><td><p>${para2}</p></td></tr>
+<tr><td><p>${para3}</p></td></tr>
+</table>
+</article>
+</body></html>`;
+  const extracted = await extractLocalArticle(html);
+  assert.equal(extracted.status, 'ok');
+  assert.match(extracted.text, /\| The city council opened an inquiry/);
+  const prepared = await prepareFromHtml({
+    html,
+    sourceUrl: 'https://fictional-daily.example/table-pipe-body',
+    inputMode: 'fixture'
+  });
+  assert.equal(prepared.extraction.status, 'ok');
+  assert.match(prepared.preparedText, /Company faces inquiry/);
+  assert.match(prepared.preparedText, /city council opened an inquiry/);
+  assert.match(prepared.preparedText, /Investigators found that the company hid safety test failures/);
+  assert.match(prepared.preparedText, /criminal charges are warranted/);
+  assert.equal(prepared.preparedText.includes('|'), false);
+  for (const span of prepared.spans) {
+    assert.equal(prepared.preparedText.slice(span.start, span.end), span.text);
+  }
+});
+
+test('Trafilatura multi-column markdown table cells still match walker td/th blocks', async () => {
+  const headline = 'Delay totals by year';
+  const html = `<!doctype html>
+<html lang="en"><head><title>Delays</title></head>
+<body>
+<article>
+<h1>${headline}</h1>
+<table>
+<tr><th>Year</th><th>Delays</th></tr>
+<tr><td>2025</td><td>3</td></tr>
+</table>
+<p>Officials said the figures cover only reported incidents.</p>
+</article>
+</body></html>`;
+  const body = 'Officials said the figures cover only reported incidents.';
+  const prepared = await prepareFromHtml({
+    html,
+    sourceUrl: 'https://fictional-daily.example/table-pipe-columns',
+    inputMode: 'fixture',
+    extractImpl: async () => ({
+      status: 'ok',
+      extractor_version: TRAFILATURA_VERSION,
+      language_detector_version: PY3LANGID_VERSION,
+      detected_language: 'en',
+      html_lang: 'en',
+      title: headline,
+      author: null,
+      date: null,
+      text: [headline, '| Year | Delays |', '| 2025 | 3 |', body].join('\n')
+    })
+  });
+  assert.equal(prepared.extraction.status, 'ok');
+  assert.match(prepared.preparedText, /Delay totals by year/);
+  assert.match(prepared.preparedText, /\bYear\b/);
+  assert.match(prepared.preparedText, /\bDelays\b/);
+  assert.match(prepared.preparedText, /\b2025\b/);
+  assert.match(prepared.preparedText, /\b3\b/);
+  assert.match(prepared.preparedText, /reported incidents/);
+  assert.equal(prepared.preparedText.includes('|'), false);
+});
+
 test('architecture section 10.2 matches first-article Trafilatura matching', async () => {
   const doc = await readFile('docs/media-lens-live-url-v2-architecture.md', 'utf8');
   const section = doc.split('### 10.2 Preparation')[1].split('### 10.3')[0];
@@ -2285,7 +2372,11 @@ test('architecture section 10.2 matches first-article Trafilatura matching', asy
   assert.match(section, /ignores whitespace and invisible control, format, and private-use characters/);
   assert.equal(section.includes("Kept span text is the walker's text."), false);
   assert.match(section, /only contains a line, or only appears inside one, is not a match/);
-  assert.match(section, /only as a run of lines, only once invisible characters are ignored, or only after the list marker is removed/);
+  assert.match(
+    section,
+    /only as a run of lines, only once invisible characters are ignored, only after the list marker is removed, or only after table pipes are removed/
+  );
+  assert.match(section, /markdown table pipes/);
   assert.match(section, /does not prevent the fallback/);
   assert.match(section, /List items alone, such as a menu or page numbers that Trafilatura kept, do not prevent this fallback/);
   assert.match(

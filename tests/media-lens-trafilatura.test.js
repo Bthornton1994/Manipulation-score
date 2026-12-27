@@ -923,7 +923,10 @@ test('a kept paragraph leaves out tag characters and direction controls that Tra
   }
 });
 
-test('only list items match after the "- " marker is removed, and other bullet characters are not markers', async () => {
+test('"- " is the only list marker; any walked block may match after it is removed', async () => {
+  // Trafilatura uses "- " for <li> and <dt>/<dd>. A nested <p> (or any other
+  // walked block) must still match that unmarked line. Other bullet glyphs
+  // are not markers and must not strip.
   const lines = [
     'Library budget update',
     '- Grant renewed for the branch library.',
@@ -938,10 +941,11 @@ test('only list items match after the "- " marker is removed, and other bullet c
     inputMode: 'fixture',
     extractImpl: extractedLines(lines)
   });
-  assert.deepEqual(
-    prepared.spans.map((span) => span.text),
-    ['Library budget update', 'Grant renewed for the branch library.']
-  );
+  assert.deepEqual(prepared.spans.map((span) => span.text), [
+    'Library budget update',
+    'Grant renewed for the branch library.',
+    'Budget approved at the Tuesday session.'
+  ]);
 });
 
 const HARBOR_BODY = [
@@ -1484,20 +1488,24 @@ test('a page that needs more run search than its budget keeps only blocks equal 
   assert.deepEqual(await keptTexts(ladderBlocks.join(''), ladder), ['Budget interview']);
 });
 
-test('the list-marker run search shares the budget, and running out there keeps no run at all', async () => {
+test('the list-marker run search shares the budget; plain-run hits survive unmarked exhaustion', async () => {
+  // 400 unmarked list-item run candidates exhaust the shared budget. The
+  // plain two-line run (Kept label / kept answer) was already found and must
+  // stay kept; unmarked exhaustion must not wipe plain-run hits.
   const lines = ['Budget interview', 'Kept label', 'kept answer'];
   for (let i = 0; i < 20000; i += 1) lines.push('- Q:');
   const blocks = ['<p>Kept label<br>kept answer</p>'];
   for (let j = 0; j < 400; j += 1) blocks.push(`<ul><li>Q:<br>${'x'.repeat(2 * j + 1)}</li></ul>`);
-  assert.deepEqual(await keptTexts(blocks.join(''), lines), ['Budget interview']);
+  assert.deepEqual(await keptTexts(blocks.join(''), lines), ['Budget interview', 'Kept label kept answer']);
 
-  // Each search fits the budget alone; together they do not.
+  // Each search fits the budget alone; together the unmarked half still
+  // exhausts. Plain-run hits survive.
   const shared = ['Budget interview', 'Kept label', 'kept answer'];
   for (let i = 0; i < 20000; i += 1) shared.push('Q:');
   for (let i = 0; i < 20000; i += 1) shared.push('- A:');
   const sharedBlocks = ['<p>Kept label<br>kept answer</p>'];
   for (let j = 0; j < 50; j += 1) sharedBlocks.push(`<p>Q:<br>${'x'.repeat(2 * j + 1)}</p>`, `<ul><li>A:<br>${'y'.repeat(2 * j + 1)}</li></ul>`);
-  assert.deepEqual(await keptTexts(sharedBlocks.join(''), shared), ['Budget interview']);
+  assert.deepEqual(await keptTexts(sharedBlocks.join(''), shared), ['Budget interview', 'Kept label kept answer']);
   assert.deepEqual(await keptTexts(sharedBlocks.filter((block) => !block.startsWith('<ul>')).join(''), shared), [
     'Budget interview',
     'Kept label kept answer'
@@ -1554,8 +1562,8 @@ function seededRandom(seed) {
 test('kept blocks match an exhaustive search over every line start and line end', async () => {
   // Reference: a block is kept when its text, without whitespace and the
   // invisible characters used here, equals one line or the joined text of
-  // consecutive lines; a <li> may also match lines without the "- " marker.
-  // Kept text leaves out those invisible characters.
+  // consecutive lines; any walked block may also match lines without the
+  // "- " marker. Kept text leaves out those invisible characters.
   const key = (text) => text.replace(/[\s​­]/g, '');
   const matches = (target, lineKeys) =>
     lineKeys.some((_, first) => {
@@ -1588,9 +1596,11 @@ test('kept blocks match an exhaustive search over every line start and line end'
     const lineKeys = lines.map(key);
     const unmarkedKeys = lines.map((line) => key(line.replace(/^- /, '')));
     const expected = ['Headline'];
-    for (const { listItem, parts } of blocks) {
+    for (const { parts } of blocks) {
       const target = key(parts.join(''));
-      if (matches(target, lineKeys) || (listItem && matches(target, unmarkedKeys))) expected.push(parts.join(' ').replace(/[\u200b\u00ad]/g, '').replace(/\s+/g, ' ').trim());
+      if (matches(target, lineKeys) || matches(target, unmarkedKeys)) {
+        expected.push(parts.join(' ').replace(/[\u200b\u00ad]/g, '').replace(/\s+/g, ' ').trim());
+      }
     }
     assert.deepEqual(await keptTexts(html, lines), expected, `page ${page}: ${JSON.stringify(lines)} ${html}`);
   }
@@ -1698,27 +1708,23 @@ test('nested CMS div paragraphs are kept with their roles under real Trafilatura
   }
 });
 
-test('a leaf div is not a list item: it does not match after the list marker is removed', async () => {
-  // Only a walked <li> may match a "- " line once the marker is removed. A
-  // leaf <div> with the same text is not kept, and the <li> with that text is.
+test('any walked block may match after the list marker is removed, including leaf containers', async () => {
+  // Trafilatura writes "- " for <li> and <dt>/<dd>. Nested <p> inside <dd> is
+  // not a list item, so unmarked matching is open to every walked block. A
+  // leaf <div>/<section> with the same text is kept when walker mode stays on
+  // (headline match); leafContainer still means it alone cannot keep walker
+  // mode via equalsOneLineExactly.
   const body = 'The harbor authority said on Thursday that dredging will not begin until next spring.';
   const lines = ['Harbor dredging delayed again', '- Harbor', body];
-  for (const [block, kept] of [
-    ['<div>Harbor</div>', ['Harbor dredging delayed again', body]],
-    ['<section>Harbor</section>', ['Harbor dredging delayed again', body]],
-    ['<ul><li>Harbor</li></ul>', ['Harbor dredging delayed again', 'Harbor', body]]
-  ]) {
+  const kept = ['Harbor dredging delayed again', 'Harbor', body];
+  for (const block of ['<div>Harbor</div>', '<section>Harbor</section>', '<ul><li>Harbor</li></ul>']) {
     const prepared = await prepareFromHtml({
       html: `<article><h1>${lines[0]}</h1>${block}<p>${body}</p></article>`,
-      sourceUrl: 'https://fictional-daily.example/leaf-not-list',
+      sourceUrl: 'https://fictional-daily.example/leaf-unmarked-list',
       inputMode: 'fixture',
       extractImpl: extractedLines(lines)
     });
-    assert.deepEqual(
-      prepared.spans.map((span) => span.text),
-      kept,
-      block
-    );
+    assert.deepEqual(prepared.spans.map((span) => span.text), kept, block);
   }
 });
 
@@ -2269,6 +2275,128 @@ test('table cell with nested paragraphs still emits the nested blocks', async ()
   assert.match(prepared.preparedText, /Investigators found that the company hid safety test failures/);
 });
 
+test('Trafilatura definition-list markers do not silently drop FAQ body when headline matches', async () => {
+  // Trafilatura 2.2.0 emits "- " for <dt>/<dd> the same way it does for <li>.
+  // Nested <p> inside <dd> is not a list item; bare <dt>/<dd> had no walker
+  // block. A matching <h1> kept walker mode and dropped the FAQ answers.
+  const headline = 'Harbor permit questions from residents';
+  const intro =
+    'The harbor authority answered resident questions about the delayed north channel dredging on Thursday.';
+  const q1 = 'Why is dredging delayed?';
+  const a1 =
+    'State regulators are still reviewing a permit for the disposal site, a spokesperson said on Thursday.';
+  const q2 = 'Who is affected by the delay?';
+  const a2 =
+    'Fishing crews say larger boats can only enter the channel at high tide this season after the latest survey.';
+  const html = `<!doctype html>
+<html lang="en"><head><title>Harbor FAQ</title></head>
+<body>
+<article>
+<h1>${headline}</h1>
+<p>${intro}</p>
+<dl>
+<dt>${q1}</dt>
+<dd><p>${a1}</p></dd>
+<dt>${q2}</dt>
+<dd><p>${a2}</p></dd>
+</dl>
+</article>
+</body></html>`;
+  const extracted = await extractLocalArticle(html);
+  if (isExtractorDownResult(extracted)) {
+    // Hosts without the pinned extractor still lock the matcher seam.
+    const prepared = await prepareFromHtml({
+      html,
+      sourceUrl: 'https://fictional-daily.example/harbor-faq-dl',
+      inputMode: 'fixture',
+      extractImpl: async () => ({
+        status: 'ok',
+        extractor_version: TRAFILATURA_VERSION,
+        language_detector_version: PY3LANGID_VERSION,
+        detected_language: 'en',
+        html_lang: 'en',
+        title: headline,
+        author: null,
+        date: null,
+        text: [headline, intro, `- ${q1}`, `- ${a1}`, `- ${q2}`, `- ${a2}`].join('\n')
+      })
+    });
+    assert.equal(prepared.extraction.status, 'ok');
+    assert.match(prepared.preparedText, /State regulators are still reviewing/);
+    assert.match(prepared.preparedText, /Fishing crews say larger boats/);
+    assert.match(prepared.preparedText, /Why is dredging delayed/);
+    return;
+  }
+  assert.equal(extracted.status, 'ok');
+  assert.match(extracted.text, /^- Why is dredging delayed\?/m);
+  assert.match(extracted.text, /^- State regulators are still reviewing/m);
+  const prepared = await prepareFromHtml({
+    html,
+    sourceUrl: 'https://fictional-daily.example/harbor-faq-dl',
+    inputMode: 'fixture'
+  });
+  assert.equal(prepared.extraction.status, 'ok');
+  assert.match(prepared.preparedText, /Harbor permit questions/);
+  assert.match(prepared.preparedText, /harbor authority answered resident questions/);
+  assert.match(prepared.preparedText, /Why is dredging delayed/);
+  assert.match(prepared.preparedText, /State regulators are still reviewing/);
+  assert.match(prepared.preparedText, /Who is affected by the delay/);
+  assert.match(prepared.preparedText, /Fishing crews say larger boats/);
+  assert.equal(prepared.preparedText.includes('- '), false);
+  for (const span of prepared.spans) {
+    assert.equal(prepared.preparedText.slice(span.start, span.end), span.text);
+  }
+});
+
+test('bare dt/dd without nested paragraphs still keep FAQ body under Trafilatura markers', async () => {
+  const headline = 'Harbor permit questions from residents';
+  const intro =
+    'The harbor authority answered resident questions about the delayed north channel dredging on Thursday.';
+  const q1 = 'Why is dredging delayed?';
+  const a1 =
+    'State regulators are still reviewing a permit for the disposal site, a spokesperson said on Thursday.';
+  const html = `<!doctype html>
+<html lang="en"><head><title>Harbor FAQ bare</title></head>
+<body>
+<article>
+<h1>${headline}</h1>
+<p>${intro}</p>
+<dl>
+<dt>${q1}</dt>
+<dd>${a1}</dd>
+</dl>
+</article>
+</body></html>`;
+  const extracted = await extractLocalArticle(html);
+  const extractImpl = isExtractorDownResult(extracted)
+    ? async () => ({
+        status: 'ok',
+        extractor_version: TRAFILATURA_VERSION,
+        language_detector_version: PY3LANGID_VERSION,
+        detected_language: 'en',
+        html_lang: 'en',
+        title: headline,
+        author: null,
+        date: null,
+        text: [headline, intro, `- ${q1}`, `- ${a1}`].join('\n')
+      })
+    : undefined;
+  if (!extractImpl) {
+    assert.equal(extracted.status, 'ok');
+    assert.match(extracted.text, /^- Why is dredging delayed\?/m);
+  }
+  const prepared = await prepareFromHtml({
+    html,
+    sourceUrl: 'https://fictional-daily.example/harbor-faq-bare-dl',
+    inputMode: 'fixture',
+    ...(extractImpl ? { extractImpl } : {})
+  });
+  assert.equal(prepared.extraction.status, 'ok');
+  assert.match(prepared.preparedText, /Why is dredging delayed/);
+  assert.match(prepared.preparedText, /State regulators are still reviewing/);
+  assert.equal(prepared.preparedText.includes('- '), false);
+});
+
 test('architecture section 10.2 matches first-article Trafilatura matching', async () => {
   const doc = await readFile('docs/media-lens-live-url-v2-architecture.md', 'utf8');
   const section = doc.split('### 10.2 Preparation')[1].split('### 10.3')[0];
@@ -2279,7 +2407,9 @@ test('architecture section 10.2 matches first-article Trafilatura matching', asy
   assert.match(section, /fall back to one block per Trafilatura line/);
   assert.match(section, /`<br>`-split paragraphs/);
   assert.match(section, /exactly equals one Trafilatura paragraph line or a run of consecutive Trafilatura paragraph lines/);
-  assert.match(section, /Only a walked `<li>` may also match after the leading `- ` list marker/);
+  assert.match(section, /Any walked block may also match after the leading `- ` list marker/);
+  assert.match(section, /list items and for `<dt>`\/`<dd>` definition-list lines/);
+  assert.match(section, /leaf definition terms and descriptions \(`dt`\/`dd` with no nested block, list, or table child\)/);
   assert.match(section, /Kept span text is the walker's text with those invisible characters removed/);
   assert.match(section, /A next-line character \(U\+0085\), which Trafilatura reads as a space, becomes a space/);
   assert.match(section, /ignores whitespace and invisible control, format, and private-use characters/);

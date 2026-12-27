@@ -49,6 +49,7 @@ const NON_LEAF_TAGS = new Set([
   ...LEAF_CONTAINER_TAGS,
   'ul',
   'ol',
+  'dl',
   'table',
   'figure',
   'header',
@@ -64,11 +65,18 @@ const NON_LEAF_TAGS = new Set([
 // contentBlocks non-empty, skips the Trafilatura-line fallback, and silently
 // drops the cell body from analysis. Distinct from leaf <div>/<section>/<main>.
 const LEAF_TABLE_CELL_TAGS = new Set(['td', 'th']);
+// FAQ / glossary bodies use <dt>/<dd>. Trafilatura 2.2.0 emits those lines
+// with the same "- " marker as <li>. Leaf terms and descriptions (no nested
+// block, list, or table child) are walked as list-like blocks so a matching
+// <h1> does not keep walker mode while silently dropping the FAQ body.
+const LEAF_DEFINITION_TAGS = new Set(['dt', 'dd']);
 const BLOCKISH_CHILD_TAGS = new Set([
   ...BLOCK_TAGS,
   ...LEAF_TABLE_CELL_TAGS,
+  ...LEAF_DEFINITION_TAGS,
   'ul',
   'ol',
+  'dl',
   'table',
   'main'
 ]);
@@ -477,10 +485,9 @@ function walkBlocks(node, { inSkipContainer } = {}) {
     return blocks;
   }
 
-  // A leaf <div>, <section>, or <main> is walked like <p>. It is not a list
-  // item, so it never matches after the list marker is removed, and it is a
+  // A leaf <div>, <section>, or <main> is walked like <p>. It is a
   // leafContainer, so it never keeps walker blocks on its own
-  // (equalsOneLineExactly).
+  // (equalsOneLineExactly), even when it matches an unmarked list line.
   if (!skipHere && LEAF_CONTAINER_TAGS.has(node.tag) && !hasNonLeafDescendant(node)) {
     const text = collapseWhitespace(innerText(node));
     if (text) {
@@ -510,6 +517,24 @@ function walkBlocks(node, { inSkipContainer } = {}) {
         text,
         attribution: { speaker: null, cue: null },
         listItem: false
+      });
+    }
+    return blocks;
+  }
+
+  // Leaf <dt>/<dd> (no nested block/list/table): treat like <li> for matching.
+  // Trafilatura 2.2.0 prefixes definition lines with "- ". A nested <p> inside
+  // <dd> is walked as a normal paragraph instead; unmarked-line matching keeps
+  // that answer when walker mode stays on.
+  if (!skipHere && LEAF_DEFINITION_TAGS.has(node.tag) && !hasBlockishChild(node)) {
+    const text = collapseWhitespace(innerText(node));
+    if (text) {
+      const classAttr = (node.attrs.class || '').toLowerCase();
+      blocks.push({
+        ...classRole(classAttr),
+        text,
+        attribution: { speaker: null, cue: null },
+        listItem: true
       });
     }
     return blocks;
@@ -555,8 +580,8 @@ function normalizeMatchText(text) {
 }
 
 // With include_formatting=False (extract_html.py), Trafilatura 2.2.0 starts a
-// list item's first line with "- " (plus nesting indent, which
-// normalizeMatchText trims). No other marker.
+// list item's and a definition-list (<dt>/<dd>) line with "- " (plus nesting
+// indent, which normalizeMatchText trims).
 const EXTRACTED_LIST_MARKER = /^- /;
 // Run search budget: RUN_SEARCH_MIN_STEPS plus RUN_SEARCH_STEPS_PER_CHAR
 // steps per character of extracted line text and walked block text. See
@@ -760,9 +785,10 @@ function extractedMatchLines(text) {
 
 /**
  * The walked blocks that equal one extracted line or a run of consecutive
- * lines, in walk order, each with its text as keptText leaves it. A walked
- * <li> may also match after the extractor's list marker is removed from each
- * line.
+ * lines, in walk order, each with its text as keptText leaves it. Any walked
+ * block may also match after the extractor's "- " list/definition marker is
+ * removed from each line (Trafilatura writes that marker for <li> and for
+ * <dt>/<dd>; nested <p> inside <dd> is not a list item but must still match).
  *
  * The run search has a budget of RUN_SEARCH_MIN_STEPS plus
  * RUN_SEARCH_STEPS_PER_CHAR steps per character of line and block text, shared
@@ -777,9 +803,9 @@ function keptExtractedBlocks(blocks, lines) {
   const plain = lineIndex(lineKeys);
   const unmarked = unmarkedLines.some((line, index) => line !== lines[index]) ? lineIndex(keysOf(unmarkedLines)) : plain;
   const keyed = blocks
-    .map((block) => ({ block, key: matchKey(normalizeMatchText(block.text || '')), listItem: block.listItem === true }))
+    .map((block) => ({ block, key: matchKey(normalizeMatchText(block.text || '')) }))
     .filter(({ key }) => key.length > 0);
-  const equalsLine = ({ key, listItem }) => plain.has(key) || (listItem && unmarked.has(key));
+  const equalsLine = ({ key }) => plain.has(key) || unmarked.has(key);
   const rest = keyed.filter((entry) => !equalsLine(entry));
 
   const lineChars = lineKeys.reduce((total, key) => total + key.length, 0);
@@ -790,15 +816,19 @@ function keptExtractedBlocks(blocks, lines) {
     budget
   );
   // With no list marker in the text, unmarked is plain and was just searched.
+  // Plain-run hits stay kept even when the unmarked search later exhausts the
+  // shared budget (listRuns null): unmarked is only an alternate spelling of
+  // the same lines.
   const listRuns =
-    runs &&
-    (unmarked === plain
-      ? new Set()
-      : unmarked.runs(
-          rest.filter(({ key, listItem }) => listItem && !runs.has(key)).map(({ key }) => key),
-          budget
-        ));
-  const equalsRun = ({ key, listItem }) => listRuns !== null && (runs.has(key) || (listItem && listRuns.has(key)));
+    runs === null
+      ? null
+      : unmarked === plain
+        ? new Set()
+        : unmarked.runs(
+            rest.filter(({ key }) => !runs.has(key)).map(({ key }) => key),
+            budget
+          );
+  const equalsRun = ({ key }) => (runs !== null && runs.has(key)) || (listRuns !== null && listRuns.has(key));
   return keyed.filter((entry) => equalsLine(entry) || equalsRun(entry)).map(({ block }) => ({ ...block, text: keptText(block.text) }));
 }
 

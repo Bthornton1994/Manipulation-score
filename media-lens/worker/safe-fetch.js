@@ -9,9 +9,11 @@
 // hostname allowlist is configured, every hop (including the first) is
 // re-checked against it before DNS pin or connect.
 //
-// Resource limits fail closed: one fetch budget (`timeoutMs`) covers the
-// whole redirect chain, so hops cannot multiply it; omitted limits fall
-// back to the defaults, never to "unbounded".
+// Resource limits fail closed: one fetch budget (`timeoutMs`) covers DNS +
+// connect + headers + body for the whole redirect chain, so hops cannot
+// multiply it; omitted limits fall back to the defaults, never to
+// "unbounded". DNS must race the same AbortSignal — a hanging lookup must
+// not hold the process-wide fetch gate past the deadline.
 //
 // Live URL remains disabled unless MEDIA_LENS_ENABLE_LIVE_URL=true. This
 // module is not a production-readiness claim.
@@ -168,6 +170,35 @@ function withTimeoutSignal(timeoutMs, outer) {
   };
 }
 
+/**
+ * Resolve `promise` unless `signal` aborts first. Used so DNS pin shares the
+ * chain deadline: node:dns/promises.lookup has no AbortSignal, so a hang
+ * would otherwise keep fetchGate (and the live-URL slot) forever.
+ */
+function raceSignal(promise, signal, onAbort) {
+  if (signal.aborted) {
+    return Promise.reject(onAbort());
+  }
+  return new Promise((resolve, reject) => {
+    const onAbortEvent = () => {
+      cleanup();
+      reject(onAbort());
+    };
+    const cleanup = () => signal.removeEventListener('abort', onAbortEvent);
+    signal.addEventListener('abort', onAbortEvent, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        cleanup();
+        reject(err);
+      }
+    );
+  });
+}
+
 async function defaultRequestImpl(ctx) {
   return performPinnedGet(ctx);
 }
@@ -266,7 +297,13 @@ async function fetchPinnedGetUnlocked(
         throw taggedError('This host is not on the operator URL allowlist.', 'live_url_not_allowlisted');
       }
 
-      const pin = await pinHost(parsed.hostname, { lookupImpl, classifyImpl });
+      // Pin must honor the chain deadline. Checking abort only *after*
+      // await pinHost lets a hung or slow DNS hold fetchGate past timeoutMs.
+      const pin = await raceSignal(
+        pinHost(parsed.hostname, { lookupImpl, classifyImpl }),
+        chain.signal,
+        () => taggedError(`Fetching ${currentUrl} timed out`, 'TIMEOUT')
+      );
       const hopBudgetMs = remaining();
       if (chain.signal.aborted || hopBudgetMs <= 0) {
         throw taggedError(`Fetching ${currentUrl} timed out`, 'TIMEOUT');

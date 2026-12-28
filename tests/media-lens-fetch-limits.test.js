@@ -218,6 +218,70 @@ test('H3: an already-aborted caller signal is TIMEOUT before any hop connects', 
   }
 });
 
+test('H3: timeoutMs covers DNS — a slow lookup times out near the budget, not after DNS returns', async () => {
+  const started = Date.now();
+  let requestStarted = false;
+  await assert.rejects(
+    () =>
+      fetchArticleSafely('https://slow-dns.example/article', {
+        timeoutMs: 120,
+        urlAllowlist: ['slow-dns.example'],
+        lookupImpl: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        requestImpl: async () => {
+          requestStarted = true;
+          throw new Error('request must not start after DNS timeout');
+        }
+      }),
+    hasCode('TIMEOUT')
+  );
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 400, `DNS must share the chain deadline; waited ${elapsed}ms`);
+  assert.equal(requestStarted, false);
+});
+
+test('H3: a never-resolving DNS lookup must TIMEOUT and release the process fetch gate', async () => {
+  const started = Date.now();
+  await assert.rejects(
+    () =>
+      fetchArticleSafely('https://hung-dns.example/article', {
+        timeoutMs: 80,
+        urlAllowlist: ['hung-dns.example'],
+        lookupImpl: () => new Promise(() => {}),
+        requestImpl: async () => {
+          throw new Error('request must not start while DNS hangs');
+        }
+      }),
+    hasCode('TIMEOUT')
+  );
+  assert.ok(Date.now() - started < 500, 'hung DNS must not hold the caller past timeoutMs');
+
+  // A follow-up fetch must not stall behind the hung lookup on fetchGate.
+  let secondLookup = 0;
+  const secondStarted = Date.now();
+  await assert.rejects(
+    () =>
+      fetchArticleSafely('https://next.example/article', {
+        timeoutMs: 200,
+        urlAllowlist: ['next.example'],
+        lookupImpl: async () => {
+          secondLookup += 1;
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        requestImpl: async () => {
+          const err = new Error('stop after pin');
+          err.code = 'STOP_AFTER_PIN';
+          throw err;
+        }
+      }),
+    hasCode('STOP_AFTER_PIN')
+  );
+  assert.equal(secondLookup, 1);
+  assert.ok(Date.now() - secondStarted < 400, 'fetchGate must be free after DNS TIMEOUT');
+});
+
 test('H4: omitting maxBytes applies the 2 MiB default byte cap, not an unbounded read', async () => {
   const chunk = Buffer.from(`<p>${'a'.repeat(65536 - 7)}</p>`);
   const fixture = await startHttpFixture({

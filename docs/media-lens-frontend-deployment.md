@@ -14,6 +14,12 @@ first deploy whose article preparation needs the pinned Trafilatura
 virtualenv. The worker must be restarted. Use the release procedure below.
 Issue #118 stays open.
 
+**2026-12 worker note (PR #201):** the next worker restart after merging
+`main` should ship atomic live-URL admission and TypeSafe
+`reserveCalls` / `settleReservation`. Do not run mixed worker versions against
+one `typesafe-budget.json`. Repository CI runs `npm run lint` and
+`npm run verify:models` before `npm test` (see root `package.json`).
+
 ## Route
 
 The public preview route is:

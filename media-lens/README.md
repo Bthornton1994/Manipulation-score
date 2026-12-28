@@ -44,6 +44,13 @@ Set with `MEDIA_LENS_MODE` (default `fixture`):
 - **`fixture`** — the only mode automated tests and CI exercise. No outbound network at all. The Jev and Newsjack adapters read local JSON fixtures under `fixtures/jev/` and `fixtures/newsjack/`.
 - **`live`** — refuses to start unless **both** `MEDIA_LENS_ENABLE_LIVE=true` and `MEDIA_LENS_TYPESAFE_API_KEY` are set. Live pasted-text analysis is disabled and is rejected before any external request. Live URL fetch is experimental, **disabled by default**, and additionally requires `MEDIA_LENS_ENABLE_LIVE_URL=true`. It is not production-ready. When those gates pass, prepared public span text from a fetched URL may be sent to TypeSafe's Jev classifier over HTTPS. Live mode reads no Newsjack output; the worker never spawns the Newsjack CLI and never calls a live news-search service. A live worker rejects `mode: "fixture"` with `400 live_fixture_disabled`; fixture examples need a fixture-mode worker.
 
+### Worker fixes in the 2026-12 release (PRs #201, #202, poteto lint/models)
+
+- **#201, live URL admission.** One controller (`createLiveUrlAdmissionController`) admits global, per-host, and concurrency budget together or denies without mutation. Authorization (`authorizeLiveUrl`) runs before admission, so rejected URLs do not burn rate limits. `runWithFetchSlot` holds the fetch slot only through `preparePayload` / article fetch, not through Jev. `claimFetchSlot` enforces one host-bound fetch per slot. Formal model: `media-lens/formal/live-url-admission.model.js`.
+- **#201, atomic TypeSafe budget.** Live Jev spends only through `reserveCalls` before the pipeline and `settleReservation` after it (HTTP attempts, retries included). Timeout or hang with no adapter count keeps the full reservation charged and may record `engine.jev.calls: null` with `privacy.external_processing.occurred: "unknown"`. H1: invalid graphs discarded by `validateOrAbstain` keep that live count or mark it unknown instead of implying zero calls. UI copy distinguishes confirmed send, unknown send, and fixture-only paths (`media-lens/media-lens.js`). Formal model: `media-lens/formal/typesafe-budget.model.js`.
+- **#202, shadow ordering tests.** Shadow and narrow-shadow HTTP tests check that the `/analyze` response finished (`writableEnded`) before shadow work runs; they no longer rely on a 2 s timing guess.
+- **Verifier scripts (repo root).** `npm run lint` runs `scripts/poteto-lint.js` (structural guards on server admission, budget reserve/settle, and related seams). `npm run verify:models` runs bounded formal checks before tests in CI.
+
 ### Worker fixes in the 2026-09 release (PRs #146, #145, #149, and release review)
 
 - **#146, fixture requests on a live worker.** A live-mode worker used to accept `mode: "fixture"` and run live Jev on fixture articles without the URL allowlist. It now returns `400 live_fixture_disabled` with "Fixture examples are disabled in live mode. Use URL mode for approved public sources, or run a fixture-only worker for local development." No article fetch or provider call happens. This rejection writes no audit line; it still counts toward the analyses-per-minute limit.
@@ -123,6 +130,8 @@ Do not paste API keys, article bodies, or URLs with credentials into tickets. To
 ## Run it
 
 ```bash
+npm run lint                # poteto structural guards (Media Lens worker)
+npm run verify:models       # bounded formal models (budget + live URL admission)
 node --test tests/*.test.js
 node media-lens/worker/analyze-fixture.js synthetic-01-quoted-vs-authorial | node media-lens/schema/validate.js
 MEDIA_LENS_MODE=fixture node media-lens/worker/server.js      # http://127.0.0.1:8787/health

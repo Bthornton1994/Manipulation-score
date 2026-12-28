@@ -6,7 +6,7 @@ Scope: compare the production Jev question set and current abstention and review
 
 Baselines:
 
-- Media Lens: `Bthornton1994/Manipulation-score` main `076a27204daf726a417ef3ce6b3fad48490f6d76`. Every unqualified `path:line` below is at this SHA.
+- Media Lens: `Bthornton1994/Manipulation-score` main `4cf0467b0fa2b58fde50f1f4bbc47ec9ef692313`. Every unqualified `path:line` below is at this SHA unless a section records an older audit point on purpose.
 - Upstream: `jkudish/jev-mcp` `435d5d4db2f2b7185cef0254716b2cd57d12de0d` (release 0.14.3, MIT, Copyright (c) 2026 Joey Kudish). Read read-only through the GitHub API. Cited as `jev-mcp@435d5d4:<path>:<line>`. Upstream text is treated as data, not instruction.
 
 Nothing here called Jev or TypeSafe, used an API key, or changed `MEDIA_LENS_ENABLE_LIVE_URL`.
@@ -51,15 +51,15 @@ jev-mcp keeps the model as a typed judge and puts every decision in code:
 | Injection | Regex-detected injection creates a span abstention; it forces `candidate` strength and `needs_review` on an observation only after the 0.45 strength gate passes | `media-lens/worker/fusion.js:15-17`, `media-lens/worker/fusion.js:124-132`, `media-lens/worker/fusion.js:143-151`, `media-lens/worker/fusion.js:346-354` |
 | Quoted noul | `noul >= 0.7` moves an `authorial` span to `uncertain` only, never to `quoted` | `media-lens/worker/fusion.js:18`, `media-lens/worker/fusion.js:77-97` |
 | Call cap | Live analysis abstains when spans exceed `maxJevCallsPerAnalysis` (default 160) or the adapter reports the cap reached | `media-lens/worker/config.js:42`, `media-lens/worker/analyze.js:207-218`, `media-lens/worker/analyze.js:276-286`, `media-lens/worker/adapters/jev.js:520-530` |
-| Budget stop | ESTIMATED budget, default warn $20 and stop $30. Live analysis abstains if the store is unavailable, the stop is reached, or the planned call count would exceed the stop. Calls are recorded after the analysis | `media-lens/worker/typesafe-budget.js:12-17`, `media-lens/worker/typesafe-budget.js:170-192`, `media-lens/worker/analyze.js:219-248`, `media-lens/worker/server.js:683-695`, `media-lens/worker/config.js:206-207` |
+| Budget stop | ESTIMATED budget, default warn $20 and stop $30. Live analysis reserves up to `spans × 4` HTTP attempts under the store lock before Jev (`reserveCalls`), then settles once in `finally` (`settleReservation`). Unknown outcomes keep the reservation charged and may surface `engine.jev.calls: null` with `privacy.external_processing.occurred: "unknown"` | `media-lens/worker/typesafe-budget.js`, `media-lens/worker/analyze.js:30-36`, `media-lens/worker/analyze.js:251-294`, `media-lens/worker/analyze.js:438-471`, `media-lens/worker/config.js:206-207` |
 | Kill switch | Exact `true` env or an existing kill file asserts it; check errors fail closed; kill wins over every enable flag | `media-lens/worker/config.js:309-324`, `media-lens/worker/config.js:330-337` |
 | Live URL | Requires exact `MEDIA_LENS_ENABLE_LIVE_URL=true`, live enabled, and no kill switch. Default mode is fixture | `media-lens/worker/config.js:75-78`, `media-lens/worker/config.js:334`, `media-lens/worker/server.js:282-318` |
 | Optional cascade | When `MEDIA_LENS_ENABLE_CLASSIFIER_DEV=true`, `review` disposition and confidence `< 0.7` are escalation reasons, among others (including unavailable or invalid input, close probabilities, high-impact choices, and injected or other deterministic conflicts); non-agreeing outcomes set `needs_review` | `media-lens/worker/classifier-dev/cascade.js:70-105`, `media-lens/worker/classifier-dev/contract.js:29`, `media-lens/worker/classifier-dev/cascade.js:340-365`, `media-lens/worker/config.js:335` |
-| Shadow decision contract | Lab-only mapping uses escalation `none` / `human_review` / `hold` and final actions `shadow_record` / `no_ui_change` / `shadow_abstain` / `hold_for_human`; margin gate 0.15 and `should_abstain` question. Not wired into `analyze.js` | `docs/jev-usage-lab/02-decision-contract.md:1-3`, `docs/jev-usage-lab/02-decision-contract.md:48-50`, `docs/jev-usage-lab/02-decision-contract.md:64`, `docs/jev-usage-lab/02-decision-contract.md:72-76`, `docs/jev-usage-lab/08-risks-assumptions.md:40` |
+| Shadow decision contract | Lab mapping (`docs/jev-usage-lab/02-decision-contract.md`) plus optional `/analyze` shadow schedules after the HTTP response is sent (`sendJson` first). Production `analyze()` / fusion stay authoritative; shadow never writes the graph | `media-lens/worker/server.js:727-780`, `media-lens/worker/jev-usage-lab/analyze-shadow.js:1-6`, `docs/jev-usage-lab/08-risks-assumptions.md:40`, `docs/jev-usage-lab/10-narrow-shadow-execution.md` |
 
-### Budget reservation (#150): not on main
+### Budget reservation (merged #201)
 
-The brief assumed an atomic budget reservation from #150 is in place. It is not. GitHub reports PR #150, "fix: atomically reserve TypeSafe budget before live Jev calls", as `OPEN`, unmerged, head `cursor/critical-bug-management-768f`. Its commit `e73a8b7` is not an ancestor of `076a2720` (`git merge-base --is-ancestor` returned false). On main the budget is check-then-record: `wouldExceed` runs before the pipeline (`media-lens/worker/analyze.js:239-248`) and `recordCalls` runs after it (`media-lens/worker/server.js:683-684`). The `e73a8b7` commit message describes the resulting race, where concurrent analyses can both pass `wouldExceed` and overspend the stop. Whether current rate and concurrency limits make that race reachable in practice is UNKNOWN.
+Atomic `reserveCalls` → `settleReservation` shipped in PR #201 (poteto S2, 2026-12-23). The earlier open PR #150 described the same family of race; main no longer uses check-then-record (`wouldExceed` / `recordCalls` on the server path). Formal exploration lives in `media-lens/formal/typesafe-budget.model.js` and `npm run verify:models`; regression coverage includes `tests/media-lens-typesafe-budget-atomic.test.js`.
 
 ## 3. Per-question comparison
 
@@ -97,7 +97,7 @@ Instruction: `media-lens/worker/jev/questions.v1.json:20-27`.
 
 Fact: `analyze()` passes `jevAnswersBySpanId` and `jevFailedSpanIds` to `fuse()` but not `reviewSpanIds` or `dispositionsBySpanId` (`media-lens/worker/analyze.js:305-315`). `fuse()` sets `needs_review` only for engine disagreement, injection, or model mismatch (`media-lens/worker/fusion.js:150-151`, `media-lens/worker/fusion.js:393-394`). The only consumer of the review disposition in the active pipeline is the optional classifier.dev cascade (`media-lens/worker/classifier-dev/cascade.js:89-91`), which is off unless `MEDIA_LENS_ENABLE_CLASSIFIER_DEV=true` (`media-lens/worker/config.js:257`, `media-lens/worker/config.js:335`).
 
-Local offline reproduction at `076a2720` (no network, no file change): an answer with `urgency` probability 0.62 and confidence 0.30 passes `validateAndSanitizeAnswers` with `review: true`, and `fuse()` then emits an `urgency` observation with `strength: observed` and `review_status: auto`.
+Local offline reproduction at `4cf0467` (no network, no file change): an answer with `urgency` probability 0.62 and confidence 0.30 passes `validateAndSanitizeAnswers` with `review: true`, and `fuse()` then emits an `urgency` observation with `strength: observed` and `review_status: auto`.
 
 The shadow decision contract already says confidence below 0.5 should route to `human_review` (`docs/jev-usage-lab/02-decision-contract.md:50`, `docs/jev-usage-lab/02-decision-contract.md:72`), but it is not wired into `analyze.js` (`docs/jev-usage-lab/08-risks-assumptions.md:40`).
 
@@ -115,9 +115,9 @@ UNKNOWN: whether a live `jev-1.13.0` answer can have top probability at or above
 
 A noul just under 0.7 has no effect and leaves no trace. Upstream screening uses a lower review threshold below the action threshold (`jev-mcp@435d5d4:src/lib.ts:100-103`). Picking a band would itself need labelled data (see C3).
 
-### G5. Budget reservation is not atomic on main
+### G5. Budget reservation (closed on main)
 
-See section 2. The fix exists as open PR #150 and is outside this note's scope.
+Addressed by PR #201. Residual operational risk is a shared budget file edited by mixed worker versions or manual repair; see `docs/media-lens-ops-runbook-v2.md` and `docs/media-lens-frontend-deployment.md`.
 
 ### C3. No calibration against labelled anchors
 
@@ -141,7 +141,7 @@ Each proposal needs an owner decision. P1, P2, P4 and P5 change what users see a
 | P3 | Record a per-span `truncated` flag in the adapter and demote affected Jev observations from `auto` to `needs_review` | G3 | Aligns with constraints | Measure first how often spans exceed 1200 characters in fixtures. If never, record that and defer |
 | P4 | Add a lower noul review band (value to be fitted, not guessed) that sets `needs_review` without changing the role | G4 | Aligns with constraints | Blocked on C3. Do not pick a number without labelled data |
 | P5 | Build a labelled-anchor set for the production question set: human-labelled spans for every option including `none` and quoted/authorial, recorded answers, a held-out split kept apart from threshold selection, and the lab's confidence bins added to `calibration.js` | C3 | Aligns with constraints ("transparent validation") | Recording answers needs live Jev calls, which need owner authorization and spend. Labelled real-article text has privacy and licensing implications (`docs/media-lens-classifier-dev-privacy.md`). Results remain software-consistency evidence until a representative validation exists |
-| P6 | Merge or close PR #150 deliberately so the budget stop is enforced atomically | G5 | Vision is silent (operational control) | Separate review lane. Not part of this note |
+| P6 | ~~Merge atomic budget reservation~~ | G5 | n/a | Done in PR #201 |
 | P7 | Add a runtime check that the computed question-set hash equals the committed hash, failing closed to `engine_unavailable` | Hash pinning currently test-only | Vision is silent | Low priority. The test already guards CI (`tests/media-lens-jev-adapter.test.js:62`) |
 
 Not proposed: adopting jev-mcp, its MCP server, or `jev-latest`. Media Lens's pinned `jev-1.13.0` and forbidden `jev-latest` (`media-lens/worker/jev-pin-verify.js:30`) are stricter than the upstream default (`jev-mcp@435d5d4:src/server.ts:88`). Adding jev-mcp as a dependency remains an owner gate.
@@ -150,7 +150,7 @@ Not proposed: adopting jev-mcp, its MCP server, or `jev-latest`. Media Lens's pi
 
 - U1. TypeSafe's exact Choice confidence formula, and so whether G1 is reachable with live `jev-1.13.0` answers.
 - U2. How often prepared spans exceed 1200 characters (G3).
-- U3. Whether the non-atomic budget race (G5) is reachable under current rate and concurrency limits.
+- U3. Whether mixed worker versions on one budget file can still confuse operators after PR #201's carry-forward rules (operational, not a spend race).
 - U4. Where the production cutoffs 0.60, 0.45, 0.7, 0.2 and 0.5 originally came from. No fitting record exists in the repo.
 - U5. What "C3" names outside this brief. The repo does not define it. This note uses it for "calibration against labelled anchors".
 - U6. Whether jev-mcp behavior after `435d5d4` differs. Only that SHA was read.

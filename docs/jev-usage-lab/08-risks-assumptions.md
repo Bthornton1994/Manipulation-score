@@ -35,7 +35,7 @@ Numbers, prices, and rate limits in that post are unverified. They are not copie
 
 ## Residual risks
 
-- The in-adapter 160 counter is racy at concurrency 4. The `analyze()` pre-check is the guard that matters. Direct adapter callers, including pin verify, do not get that pre-check.
+- The in-adapter 160 counter is still racy at concurrency 4. Span-count abstention and budget `reserveCalls` in `analyze()` are the worker guards. Direct adapter callers, including pin verify, do not get those checks. TypeSafe spend races on concurrent analyses were closed by atomic reserve/settle (PR #201).
 - Shadow disagreement can look like model error when it is a missing text marker or an upstream abstention.
 - `/analyze` schedules shadow from `server.js` after the response is sent. `analyze()`, `fusion.js`, and `adapters/jev.js` do not import the lab. The schedule does not read `final_action` back into the graph. A later change that did would violate the contract.
 - Claim-support options include `supported` and `contradicted` so the log can show a bad answer. The policy hold is the control. If a future mapper trusts `model_option` instead of `final_action`, it would violate the contract.

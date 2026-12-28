@@ -89,7 +89,7 @@ The title-cap regression uses shorter identifiers. Its serialized length is **88
 
 ## When a narrow request is made
 
-`/analyze` finishes the production graph and sends it. A timer then runs the narrow schedule. The timer is not awaited. A throw, timeout, or provider error does not change the status or the body.
+`/analyze` finishes the production graph and sends it with `sendJson` before any shadow arm runs (`media-lens/worker/server.js`). A timer then runs the narrow schedule. The timer is not awaited. A throw, timeout, or provider error does not change the status or the body. Regression tests assert `res.writableEnded === true` when shadow work starts (PR #202); they do not use a wall-clock guess.
 
 The schedule asks one request per eligible span. Eligible spans are the ones production would send to Jev: a safe span id, non-empty text, and a role other than `boilerplate` or `byline_meta`. Questions that share that span go in one state. `observed_vs_candidate` is not sent. The planner refuses it as `derived_in_app`. Two spans never share a request.
 

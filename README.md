@@ -29,6 +29,13 @@ Open http://localhost:4173.
 node --test tests/*.test.js
 ```
 
+Media Lens worker changes also run structural lint and formal model checks before tests in CI:
+
+```bash
+npm run lint          # scripts/poteto-lint.js
+npm run verify:models # media-lens/formal/run-models.js
+```
+
 ## Deploy
 
 GitHub Actions deploys to GitHub Pages on pushes to `main`. Enable Pages under repository Settings → Pages → Source: **GitHub Actions**.

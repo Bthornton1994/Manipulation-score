@@ -1,6 +1,6 @@
 # 01 — Current-state Jev audit
 
-Audit commit: `1d3f3798aa28855a1e7aacff08e1f15e80d03c44` (`main` tip at the start of this work).
+Audit commit: `1d3f3798aa28855a1e7aacff08e1f15e80d03c44` (`main` tip at the start of this work). **2026-12 maintenance:** budget spend is `reserveCalls` / `settleReservation` (PR #201); durable `calls` counts HTTP attempts including retries; live-URL limits use `runWithFetchSlot` after `authorizeLiveUrl` (PR #201). See `docs/media-lens-ops-runbook-v2.md` §3 and `media-lens/README.md`.
 
 Scope: this Manipulation Score repo only. CareReserve and StageForge were not inspected or modified. Pull requests #141 and #143 were not updated. Issue #118 was not closed. No live flag, Caddy file, credential, classifier.dev setting, or pasted-text path was changed. No TypeSafe request was sent for this audit.
 
@@ -52,7 +52,7 @@ Live `/analyze` call count, when the pipeline actually reaches Jev:
 - Logical calls = one per eligible span (`engine.jev.calls`).
 - Each logical call is one HTTP request containing both questions.
 - `runWithConcurrency` uses 4 workers unless a caller sets `concurrency`. The server does not set it, so the server path uses 4.
-- Retries are inside `callLive`. `JEV_MAX_RETRY_ATTEMPTS` is 4. Retryable statuses are 408, 429, and 500–599. Backoff starts at 250 ms and doubles. `Retry-After` is honored up to 5 seconds. A retried span still increments `calls` once. The estimated budget in `server.js` records `engine.jev.calls`, not the number of HTTP attempts.
+- Retries are inside `callLive`. `JEV_MAX_RETRY_ATTEMPTS` is 4. Retryable statuses are 408, 429, and 500–599. Backoff starts at 250 ms and doubles. `Retry-After` is honored up to 5 seconds. `engine.jev.calls` still counts eligible spans sent. The durable ESTIMATED budget reserves and settles on HTTP attempts (retries included), capped by the reservation taken before the pipeline runs (PR #201).
 
 Fixture mode increments `calls` once per eligible span and does not send HTTP.
 
@@ -114,7 +114,7 @@ There is no production margin gate. A 0.51 / 0.49 split can pass if the choice i
 | Call cap | `analyze.js` abstains with zero provider calls when `spansForJev.length > maxJevCalls`. The adapter also stops new spans once `calls >= cap` and sets `capReached`. If that happens, `analyze.js` discards the partial result and abstains | 160 | Env: `MEDIA_LENS_MAX_JEV_CALLS_PER_ANALYSIS`. Still enforced on the worker path. Pin verify does not pass the cap |
 | Retry | `callLive`, 4 attempts | see above | Non-retryable HTTP, redirect, and fail-closed pin errors stop immediately |
 | Kill switch | `effectiveLiveFlags` / `isKillSwitchAsserted` | off | `MEDIA_LENS_KILL_SWITCH=true` or a present kill file forces Jev adapter mode `disabled` when mode is live, and blocks pin verify |
-| Budget stop | `analyze.js` before `analyzeSpans`, live mode only | estimated warn $20 / stop $30 | Estimated. Not verified provider billing. No article text in the budget file |
+| Budget stop | `analyze.js` `reserveLiveBudget` before `analyzeSpans`, `settleReservation` in `finally`, live mode only | estimated warn $20 / stop $30 | Estimated. Not verified provider billing. No article text in the budget file. Atomic under the store lock (PR #201) |
 
 The in-adapter cap counter is not atomic across the 4 concurrent workers. The reliable worker guard is the pre-check in `analyze.js`: more than 160 eligible spans produces an abstention and zero calls. At 160 or fewer, the in-adapter cap is not reached.
 

@@ -4,6 +4,15 @@ const UNICODE_SPACES = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g;
 const FORMAT_CHARS = /[\u200B-\u200D\uFEFF]/g;
 /** Combining grapheme joiner — Mn, not Cf; same between-token joiner class as U+2060. */
 const COMBINING_GRAPHEME_JOINER = /\u034F/g;
+/**
+ * Musical notation symbols (Byzantine U+1D000–U+1D0FF, Musical Symbols
+ * U+1D100–U+1D1FF, Ancient Greek Musical Notation U+1D200–U+1D24F).
+ * These are mostly So (not Cc/Cf / Default_Ignorable / JS `\s`), so they survive
+ * control/format mapping and can hide threat verbs. Includes the Cf beam/slur
+ * controls in U+1D173–U+1D17A (already Cf-mapped; listed for mid-word repair).
+ */
+const MUSICAL_SYMBOL_CHARS = /[\u{1D000}-\u{1D24F}]/gu;
+const MIDWORD_MUSICAL_SYMBOLS = /(?<=\p{L})[\u{1D000}-\u{1D24F}]+(?=\p{L})/gu;
 
 /**
  * Map C0/C1 controls to spaces while preserving newline/CR for paragraph splits.
@@ -14,11 +23,25 @@ function mapControlChars(ch) {
 }
 
 /**
+ * Strip musical-notation symbols that sit between letters.
+ *
+ * Default normalization space-maps these so between-token separators still match
+ * (`kill\u{1D1A0}you` → `kill you`). The same characters mid-word (`ki\u{1D1A0}ll`)
+ * become `ki ll` under space-mapping and break `\bkill\s+you\b`. Safety dual-paths
+ * this repair on the original string after the default normalize.
+ */
+export function repairMidwordMusicalSymbols(text) {
+  return (text || '').normalize('NFKC').replace(MIDWORD_MUSICAL_SYMBOLS, '');
+}
+
+/**
  * Normalize text for scoring and safety matching while preserving paragraph breaks.
  *
  * Between-token Cc/Cf separators are space-mapped (not stripped) so patterns like
  * `\bkill\s+you\b` still match. FORMAT_CHARS / soft hyphen remain strip-mode for
  * mid-word repair; between-word strip-glue for those is tracked separately (#57).
+ * Musical notation symbols are space-mapped the same way (they are not `\s`);
+ * mid-word repair is handled in safety via `repairMidwordMusicalSymbols`.
  */
 export function normalizeAnalysisText(text) {
   return (text || '')
@@ -28,6 +51,7 @@ export function normalizeAnalysisText(text) {
     .replace(SMART_APOSTROPHE, "'")
     .replace(SMART_QUOTE, '"')
     .replace(UNICODE_SPACES, ' ')
+    .replace(MUSICAL_SYMBOL_CHARS, ' ')
     .replace(/\p{Cc}/gu, mapControlChars)
     .replace(/\p{Cf}/gu, ' ')
     .replace(COMBINING_GRAPHEME_JOINER, ' ')

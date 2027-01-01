@@ -1648,6 +1648,62 @@ test('leaf div/section article body is not silently dropped when headline still 
   }
 });
 
+test('leaf center article body is not silently dropped when headline still matches', async () => {
+  // Email/newsletter and legacy CMS markup still put claim-bearing body in
+  // <center> with <br> paragraph breaks, not <p>. Trafilatura extracts those
+  // lines, but the walker previously walked through <center> without emitting
+  // a block. A matching <h1> kept walker blocks (equalsOneLineExactly),
+  // skipped the Trafilatura-line fallback, and omitted the center body from
+  // preparedText / Jev. Nested <p> inside <center> already worked; leaf
+  // <div>/<section>/<main> already worked (#160). Distinct from open #183
+  // (h4/h5/h6), #204 (numeric entities), #205 (table pipes), #207 (dl FAQ).
+  const headline = 'Company faces inquiry after safety report';
+  const para1 = 'The city council opened an inquiry after residents raised alarms about factory emissions near the river.';
+  const para2 =
+    'Investigators found that the company hid safety test failures from regulators for more than two years.';
+  const para3 = 'Officials said further hearings will examine whether criminal charges are warranted under state law.';
+  const html = `<!doctype html>
+<html lang="en"><head><title>Safety probe</title></head>
+<body>
+<nav>Home About Contact Privacy</nav>
+<article>
+<h1>${headline}</h1>
+<center>
+${para1}<br><br>
+${para2}<br><br>
+${para3}
+</center>
+</article>
+</body></html>`;
+  const prepared = await prepareFromHtml({
+    html,
+    sourceUrl: 'https://fictional-daily.example/center-body',
+    inputMode: 'fixture',
+    extractImpl: async () => ({
+      status: 'ok',
+      extractor_version: TRAFILATURA_VERSION,
+      language_detector_version: PY3LANGID_VERSION,
+      detected_language: 'en',
+      html_lang: 'en',
+      title: headline,
+      author: null,
+      date: null,
+      // Include the headline so the walked <h1> equals one line and keeps
+      // walker blocks, the path that previously skipped the fallback.
+      text: [headline, para1, para2, para3].join('\n')
+    })
+  });
+  assert.equal(prepared.extraction.status, 'ok');
+  assert.match(prepared.preparedText, /Company faces inquiry/);
+  assert.match(prepared.preparedText, /Investigators found that the company hid safety test failures/);
+  assert.match(prepared.preparedText, /criminal charges are warranted/);
+  assert.match(prepared.preparedText, /city council opened an inquiry/);
+  assert.equal(prepared.preparedText.includes('Privacy'), false);
+  for (const span of prepared.spans) {
+    assert.equal(prepared.preparedText.slice(span.start, span.end), span.text);
+  }
+});
+
 test('nested CMS div paragraphs are kept with their roles under real Trafilatura extraction', async () => {
   // Trafilatura 2.2.0 drops this <h1> as the page title, so the <h2> kicker
   // is the block that equals one line and keeps walker blocks: a leaf <div>

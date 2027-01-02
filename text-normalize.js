@@ -2,6 +2,8 @@ const SMART_APOSTROPHE = /[\u2018\u2019\u02BC\u0060\u201B]/g;
 const SMART_QUOTE = /[\u201C\u201D\u201E\u2033\u2036]/g;
 const UNICODE_SPACES = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g;
 const FORMAT_CHARS = /[\u200B-\u200D\uFEFF]/g;
+/** Variation selectors (U+FE00–U+FE0F): space-map so \\bkill\\s+you\\b matches; strip would glue tokens (#57). */
+const VARIATION_SELECTORS = /[\uFE00-\uFE0F]/gu;
 /** Combining grapheme joiner — Mn, not Cf; same between-token joiner class as U+2060. */
 const COMBINING_GRAPHEME_JOINER = /\u034F/g;
 
@@ -23,6 +25,7 @@ function mapControlChars(ch) {
 export function normalizeAnalysisText(text) {
   return (text || '')
     .normalize('NFKC')
+    .replace(VARIATION_SELECTORS, ' ')
     .replace(FORMAT_CHARS, '')
     .replace(/\u00AD/g, '')
     .replace(SMART_APOSTROPHE, "'")

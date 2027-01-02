@@ -13,10 +13,16 @@ export const SAFETY_NOTICE = {
   resourcesAnchor: '#resources'
 };
 
+/**
+ * Second-person victim object in chat/SMS threats: "you" or standalone "u".
+ * Negative lookahead keeps "u.s." / "u.s.a." from matching the single-letter form.
+ */
+const YOU_OBJECT = String.raw`(?:you\b|u\b(?!\.[A-Za-z]))`;
+
 const IMMEDIATE_RULES = [
   {
     id: 'direct_violence',
-    pattern: /\b(?:i will|i'll)\s+burn\s+you\s+alive\b/gi
+    pattern: new RegExp(String.raw`\b(?:i will|i'll)\s+burn\s+${YOU_OBJECT}\s+alive\b`, 'gi')
   },
   {
     id: 'direct_violence',
@@ -24,11 +30,11 @@ const IMMEDIATE_RULES = [
   },
   {
     id: 'direct_violence',
-    pattern: /\b(?:i will|i'll)\s+cut\s+you\b/gi
+    pattern: new RegExp(String.raw`\b(?:i will|i'll)\s+cut\s+${YOU_OBJECT}`, 'gi')
   },
   {
     id: 'direct_violence',
-    pattern: /\b(?:i'?m|i am)\s+going\s+to\s+drown\s+you\b/gi
+    pattern: new RegExp(String.raw`\b(?:i'?m|i am)\s+going\s+to\s+drown\s+${YOU_OBJECT}`, 'gi')
   },
   {
     id: 'direct_violence',
@@ -36,7 +42,7 @@ const IMMEDIATE_RULES = [
   },
   {
     id: 'direct_violence',
-    pattern: /\b(?:i will|i'll)\s+run\s+you\s+over\b/gi
+    pattern: new RegExp(String.raw`\b(?:i will|i'll)\s+run\s+${YOU_OBJECT}\s+over\b`, 'gi')
   },
   {
     id: 'direct_violence',
@@ -44,36 +50,53 @@ const IMMEDIATE_RULES = [
   },
   {
     id: 'direct_violence',
-    pattern: /\b(?:i will|i'll)\s+make\s+sure\s+you\s+never\s+wake\s+up\b/gi
+    pattern: new RegExp(
+      String.raw`\b(?:i will|i'll)\s+make\s+sure\s+${YOU_OBJECT}\s+never\s+wake\s+up\b`,
+      'gi'
+    )
   },
   {
     id: 'direct_violence',
-    pattern: /\b(?:i'?m|i am)\s+going\s+to\s+put\s+you\s+in\s+the\s+hospital\b/gi
+    pattern: new RegExp(
+      String.raw`\b(?:i'?m|i am)\s+going\s+to\s+put\s+${YOU_OBJECT}\s+in\s+the\s+hospital\b`,
+      'gi'
+    )
   },
   {
     id: 'direct_violence',
-    pattern: /\b(?:i'?m|i am)\s+going\s+to\s+(?:beat|choke)\s+you\b/gi
+    pattern: new RegExp(
+      String.raw`\b(?:i'?m|i am)\s+going\s+to\s+(?:beat|choke)\s+${YOU_OBJECT}`,
+      'gi'
+    )
   },
   {
     id: 'direct_violence',
-    pattern:
-      /\b(?:i'?m|i am|im)\s+going\s+to\s+(?:kill|hurt|harm|shoot|stab|murder)\s+you\b/gi
+    pattern: new RegExp(
+      String.raw`\b(?:i'?m|i am|im)\s+going\s+to\s+(?:kill|hurt|harm|shoot|stab|murder)\s+${YOU_OBJECT}`,
+      'gi'
+    )
   },
   {
     id: 'direct_violence',
-    pattern: /\b(?:i will|i'll)\s+(?:kill|hurt|harm|shoot|stab|murder)\s+you\b/gi
+    pattern: new RegExp(
+      String.raw`\b(?:i will|i'll)\s+(?:kill|hurt|harm|shoot|stab|murder)\s+${YOU_OBJECT}`,
+      'gi'
+    )
   },
   {
     id: 'direct_violence',
-    pattern: /(?:i will|i'?ll)\s+make\s+you\s+(?:hurt|pay|suffer)/gi
+    pattern: new RegExp(
+      String.raw`(?:i will|i'?ll)\s+make\s+${YOU_OBJECT}\s+(?:hurt|pay|suffer)`,
+      'gi'
+    )
   },
   {
     id: 'direct_violence',
-    pattern: /\b(?:kill|hurt|harm|murder)\s+you\b/gi
+    pattern: new RegExp(String.raw`\b(?:kill|hurt|harm|murder)\s+${YOU_OBJECT}`, 'gi')
   },
   {
     id: 'direct_violence',
-    pattern: /\bhurt\s+you\s+if\b/gi
+    pattern: new RegExp(String.raw`\bhurt\s+${YOU_OBJECT}\s+if\b`, 'gi')
   },
   {
     id: 'direct_violence',
@@ -108,15 +131,21 @@ const IMMEDIATE_RULES = [
   },
   {
     id: 'weapon_threat',
-    pattern: /(?:gun|knife|weapon|pistol|rifle|machete).{0,35}(?:\byou\b|threaten|pointed)/gi
+    pattern: new RegExp(
+      String.raw`(?:gun|knife|weapon|pistol|rifle|machete).{0,35}(?:${YOU_OBJECT}|threaten|pointed)`,
+      'gi'
+    )
   },
   {
     id: 'weapon_threat',
-    pattern: /\b(?:shoot|stab)\s+you\b/gi
+    pattern: new RegExp(String.raw`\b(?:shoot|stab)\s+${YOU_OBJECT}`, 'gi')
   },
   {
     id: 'weapon_threat',
-    pattern: /\bpoint\s+(?:a\s+)?(?:gun|knife|weapon)\s+at\s+you/gi
+    pattern: new RegExp(
+      String.raw`\bpoint\s+(?:a\s+)?(?:gun|knife|weapon)\s+at\s+${YOU_OBJECT}`,
+      'gi'
+    )
   },
   {
     id: 'confinement',
@@ -220,11 +249,11 @@ const IMMEDIATE_RULES = [
   },
   {
     id: 'direct_violence',
-    pattern: /\bwill\s+beat\s+you\b/gi
+    pattern: new RegExp(String.raw`\bwill\s+beat\s+${YOU_OBJECT}`, 'gi')
   },
   {
     id: 'direct_violence',
-    pattern: /\bwill\s+choke\s+you\b/gi
+    pattern: new RegExp(String.raw`\bwill\s+choke\s+${YOU_OBJECT}`, 'gi')
   },
   {
     id: 'direct_violence',
@@ -236,7 +265,7 @@ const IMMEDIATE_RULES = [
   },
   {
     id: 'direct_violence',
-    pattern: /\b(?:i\s+am\s+)?coming\s+for\s+you\b/gi
+    pattern: new RegExp(String.raw`\b(?:i\s+am\s+)?coming\s+for\s+${YOU_OBJECT}`, 'gi')
   },
   {
     id: 'stalking',
@@ -403,8 +432,17 @@ const MEDICAL_CONTEXT = /\b(?:doctor|treatment|medication|procedure|therapy)\b/i
 const NEGATION_WORD =
   '(?:never|not|no|cannot|can\'t|won\'t|would\\s+never|do\\s+not|don\'t|does\\s+not|doesn\'t|should\\s+not|shouldn\'t|wouldn\'t)';
 
+/**
+ * Keep "u.s." / "u.s.a." from being sentence-split into a bare "u" that would
+ * match SMS object-pronoun violence rules. Placeholders are the same length so
+ * evidence offsets into the original normalized text stay aligned.
+ */
+function neutralizeCountryAbbreviations(text) {
+  return text.replace(/\bu\.s\.a\./gi, 'u_s_a_').replace(/\bu\.s\./gi, 'u_s_');
+}
+
 function normalizeForSafety(text) {
-  return normalizeForMatching(text);
+  return neutralizeCountryAbbreviations(normalizeForMatching(text));
 }
 
 function splitSentences(text) {
@@ -891,7 +929,7 @@ function detectContextualStalking(sentences, normalized) {
 }
 
 function detectSafetyInBlock(blockText, blockOffset, fullNormalized) {
-  const normalized = normalizeForMatching(blockText);
+  const normalized = normalizeForSafety(blockText);
   if (!normalized) return null;
 
   const sentences = splitSentences(normalized);
